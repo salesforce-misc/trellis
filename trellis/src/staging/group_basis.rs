@@ -3565,8 +3565,10 @@ impl GroupTargetPlan {
     ///
     /// Two statements: the first fills `cells` (a temp table, quoted and
     /// `pg_temp.`-qualified) with each cell, the `ctid` of its hidden row
-    /// (`NULL` if none), its held partials and its new ones; the caller
-    /// analyzes it; the second writes from it. The cells are matched to the
+    /// (`NULL` if none), its held partials and its new ones, stored in
+    /// `ctid` order; the caller analyzes it; the second writes from it,
+    /// updating the held cells in that order (ADR-0028, W2) under
+    /// [`CELL_WRITE_SETTINGS`]. The cells are matched to the
     /// hidden rows and to the `GROUP BY` by hash joins on
     /// [`Self::group_match`], not by a lookup per cell: a build's cells are
     /// every cell of the side. Postgres has no statistics for that match's
@@ -3585,11 +3587,15 @@ impl GroupTargetPlan {
     /// the dead row, never another key's cell in a freed line pointer.
     /// Its held partials were zero, as the collection
     /// deletes only zero cells, so its change is the same either way. The
-    /// cells to insert are those the update didn't write, an anti-join of the
-    /// cells against the update's rows (a cell with no hidden row has a
-    /// `NULL` `__hc`, which matches none). It is the bare `not exists`: an
-    /// `or` beside it keeps it a subplan, which rescans the update's rows
-    /// once per cell when they outgrow memory. They are inserted in group
+    /// cells to insert are those with no hidden row (a `NULL` `__hc`) and
+    /// those the update didn't write, an anti-join of the held cells
+    /// against the update's rows. The two are a `union all`: an `or` keeps
+    /// the `not exists` a subplan, which rescans the update's rows once per
+    /// cell. The anti-join takes only the held cells because, with hash
+    /// joins off, it may be a nested loop over the update's rows, planned
+    /// from `cells`' statistics: a rebuild over a hidden table holding too
+    /// few of the cells for `analyze`'s sample to see estimates the update
+    /// at one row. They are inserted in group
     /// order, so the hidden table's group index fills in order: in hash
     /// order, each insert dirties a random index page, written again as a
     /// full-page image after every checkpoint.
@@ -3626,7 +3632,8 @@ impl GroupTargetPlan {
              from (select distinct {col_list} from {recomputed}) rg \
              left join (select x.ctid as __hc, {x_cols}, {held} from {hidden} x) h \
                  on {h_match} \
-             left join (select * from {grouped} where not __meta) n on {n_match}",
+             left join (select * from {grouped} where not __meta) n on {n_match} \
+             order by h.__hc",
             table = cells.trim_start_matches("pg_temp."),
             recomputed = self.recomputed,
             hidden = self.hidden_ident,
@@ -3646,8 +3653,12 @@ impl GroupTargetPlan {
              ), \
              ins as ( \
                  insert into {hidden} ({insert_cols}) \
-                 select {insert_values} from {cells} r, snap \
-                 where not exists (select from up where up.__hc = r.__hc) \
+                 select {insert_values} from ( \
+                     select * from {cells} r where r.__hc is null \
+                     union all \
+                     select * from {cells} r where r.__hc is not null \
+                         and not exists (select from up where up.__hc = r.__hc) \
+                 ) r, snap \
                  order by {r_cols} \
              ), \
              d as (insert into {deltas} ({delta_cols}) select {delta_values} from {cells} r) \
@@ -5149,11 +5160,27 @@ pub(super) async fn write_join_build_cells(
         &plan.target,
     )
     .await?;
+    txn.batch_execute(CELL_WRITE_SETTINGS).await?;
     txn.query_one(&write, &[]).await?;
-    txn.batch_execute(&format!("close {MATCH_HOLD}; {BULK_PLAN_RESET}"))
-        .await?;
+    txn.batch_execute(&format!(
+        "close {MATCH_HOLD}; {CELL_WRITE_RESET}; {BULK_PLAN_RESET}"
+    ))
+    .await?;
     Ok(())
 }
+
+/// The settings [`write_join_build_cells`]'s write runs under. Its joins
+/// are all on `ctid`, none on [`BULK_PLAN_SETTINGS`]'s arrays, so a merge
+/// join is allowed again; a hash join is not. With none, the update is a
+/// nested loop over `cells`, which its fill stored in `ctid` order, with a
+/// TID scan of the hidden table inside, or a merge join on `ctid`: either
+/// way it rewrites the held cells in the order they are stored (ADR-0028,
+/// W2). A hash join hands them over in `cells`' order, or batch by batch
+/// past `work_mem`, scattered over the table. The insert's anti-join
+/// against the update's rows is then a merge join, sorting `ctid`s.
+pub(super) const CELL_WRITE_SETTINGS: &str =
+    "set local enable_hashjoin = off; set local enable_mergejoin to default";
+pub(super) const CELL_WRITE_RESET: &str = "set local enable_hashjoin to default";
 
 /// The cursor [`write_join_build_cells`] holds open from before its match
 /// statement until its write is done, for its snapshot alone.
