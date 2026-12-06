@@ -6,6 +6,7 @@
 pub mod attver;
 pub mod drain_driver;
 pub mod pipeline;
+pub mod plans;
 pub mod relabel;
 pub mod render_lab;
 pub mod resume_passes;

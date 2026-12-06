@@ -18,7 +18,8 @@
 //! `limit` could cut between them.
 //!
 //! **Trimming.** Each side is `limit`ed separately, so a page ends at the
-//! lowest last key of the sides that filled the limit. The sides' keys are
+//! lowest last key of the sides that filled the limit, or of the window a
+//! side is computed from ([`Keyset::ranked_in_window`]). The sides' keys are
 //! ranked together, a dense rank over the typed order in the one statement,
 //! so "past the end" is an integer comparison however the key sorts, and the
 //! end's key text is read off the row that ranks last.
@@ -383,7 +384,26 @@ impl Keyset {
         bounds: &[i32],
         extra: &str,
     ) -> String {
-        self.ranked_as(ctes, sides, bounds, extra, Match::Text)
+        self.ranked_as(ctes, sides, bounds, None, extra, Match::Text)
+    }
+
+    /// [`Keyset::ranked`] for a page whose expected side is computed from a
+    /// window: `window` names a CTE of the first `$1` rows past the cursor
+    /// that side is computed from, with the columns `__k` and `__c0…`. The
+    /// side may hold fewer keys than its window (an `INNER JOIN` miss or a
+    /// `WHERE` drops rows), so its own count can't say the page is full: a
+    /// full window ends the page at its last key, as a bounding side that
+    /// filled the limit does. The window's rows are not reported; one row of
+    /// side 0, its key empty, carries `page_end` whatever else the page holds.
+    pub(super) fn ranked_in_window(
+        &self,
+        ctes: &str,
+        window: &str,
+        sides: &[(i32, &str)],
+        bounds: &[i32],
+        extra: &str,
+    ) -> String {
+        self.ranked_as(ctes, sides, bounds, Some(window), extra, Match::Text)
     }
 
     /// [`Keyset::ranked`], keys matched by the key columns' types' equality
@@ -404,7 +424,7 @@ impl Keyset {
         bounds: &[i32],
         extra: &str,
     ) -> String {
-        self.ranked_as(ctes, sides, bounds, extra, Match::Value)
+        self.ranked_as(ctes, sides, bounds, None, extra, Match::Value)
     }
 
     /// In a statement of [`Keyset::ranked_by_value`]'s, the text the page
@@ -439,23 +459,33 @@ impl Keyset {
         ctes: &str,
         sides: &[(i32, &str)],
         bounds: &[i32],
+        window: Option<&str>,
         extra: &str,
         by: Match,
     ) -> String {
-        let all: Vec<String> = sides
+        let carried: String = (0..self.pk.len()).map(|i| format!(", __c{i}")).collect();
+        let mut all: Vec<String> = sides
             .iter()
-            .map(|(n, cte)| {
-                let carried: String = (0..self.pk.len()).map(|i| format!(", __c{i}")).collect();
-                format!("select {n}::int as __side, __k{carried}, __v from {cte}")
-            })
+            .map(|(n, cte)| format!("select {n}::int as __side, __k{carried}, __v from {cte}"))
             .collect();
         let order = self.order_by(&self.carried(None));
-        let ends: Vec<String> = bounds
-            .iter()
-            .map(|n| {
-                format!("(select max(__r) from ranked where __side = {n} having count(*) >= $1)")
-            })
-            .collect();
+        let end = |n: i32| {
+            format!("(select max(__r) from ranked where __side = {n} having count(*) >= $1)")
+        };
+        let mut ends: Vec<String> = bounds.iter().map(|n| end(*n)).collect();
+        // The window ranks as side 0, which no caller's side is. Its rows
+        // are not reported, but one row of side 0 always is: a full window
+        // whose rows the sides all miss ends a page that has no other row,
+        // and its end must still reach the caller.
+        let (mut shown, mut marker) = ("", String::new());
+        if let Some(window) = window {
+            all.push(format!(
+                "select 0, __k{carried}, null::text[] from {window}"
+            ));
+            ends.push(end(0));
+            shown = "r.__side <> 0 and ";
+            marker = " union all select 0, page.page_end, '', null::text[] from page".to_string();
+        }
         // The key text each rank is reported by: a row's own, or under
         // `Match::Value` one text for the equal keys of a rank, the
         // lowest-numbered side's (a side has one key of a rank: its keys are
@@ -484,7 +514,7 @@ impl Keyset {
                 select e.pe_r, (select __k from {named} where __r = e.pe_r limit 1) as page_end \
                 from (select least({ends}) as pe_r) e) \
              select r.__side, page.page_end, r.__k, r.__v from {rows}, page \
-              where page.pe_r is null or r.__r <= page.pe_r{extra}",
+              where {shown}(page.pe_r is null or r.__r <= page.pe_r){marker}{extra}",
             all = all.join(" union all "),
             ends = ends.join(", "),
         )
@@ -713,11 +743,20 @@ mod walk_tests {
         format!("({})", parts.join(", "))
     }
 
-    /// Each side's key texts, read whole.
-    async fn keys(client: &tokio_postgres::Client, ks: &Keyset, table: &str) -> BTreeSet<String> {
+    /// Each side's key texts, read whole, those `kept` (over the key text
+    /// `__k`) only.
+    async fn keys(
+        client: &tokio_postgres::Client,
+        ks: &Keyset,
+        table: &str,
+        kept: &str,
+    ) -> BTreeSet<String> {
         let key = ddl::pk_key_sql_expr(ks.columns(), None);
         client
-            .query(&format!("select {key} from {table}"), &[])
+            .query(
+                &format!("select __k from (select {key} as __k from {table}) x where {kept}"),
+                &[],
+            )
             .await
             .expect("read the keys")
             .iter()
@@ -725,12 +764,19 @@ mod walk_tests {
             .collect()
     }
 
+    /// The source rows a windowed walk keeps, by their key text `__k`: every
+    /// row, about half, and about one in sixteen, so whole pages of a window
+    /// keep none (an `INNER JOIN` miss or a `WHERE` that drops rows).
+    const KEPT: [&str; 3] = ["true", "md5(__k) < '8'", "md5(__k) < '1'"];
+
     /// Walks `src` against `tgt`, `limit` keys a page: for each side, the
-    /// page each key was read on.
+    /// page each key was read on. With `window`, the source side is the rows
+    /// of a window of `src` that it keeps ([`Keyset::ranked_in_window`]).
     async fn walk(
         client: &mut tokio_postgres::Client,
         template: &Keyset,
         limit: i64,
+        window: Option<&str>,
     ) -> [BTreeMap<String, usize>; 2] {
         let mut seen: [BTreeMap<String, usize>; 2] = Default::default();
         let mut after: Option<String> = None;
@@ -749,16 +795,31 @@ mod walk_tests {
                     )
                 })
             };
-            let sql = ks.ranked(
-                &format!(
-                    "s as materialized ({}), t as materialized ({}), ",
-                    side("src"),
-                    side("tgt")
+            let sql = match window {
+                None => ks.ranked(
+                    &format!(
+                        "s as materialized ({}), t as materialized ({}), ",
+                        side("src"),
+                        side("tgt")
+                    ),
+                    &[(1, "s"), (2, "t")],
+                    &[1, 2],
+                    "",
                 ),
-                &[(1, "s"), (2, "t")],
-                &[1, 2],
-                "",
-            );
+                Some(kept) => ks.ranked_in_window(
+                    &format!(
+                        "w as materialized ({}), \
+                         s as materialized (select * from w where {kept}), \
+                         t as materialized ({}), ",
+                        side("src"),
+                        side("tgt")
+                    ),
+                    "w",
+                    &[(1, "s"), (2, "t")],
+                    &[2],
+                    "",
+                ),
+            };
             let rows = Keyset::run(client, &sql, limit, false)
                 .await
                 .unwrap_or_else(|e| panic!("{e:?}\n{sql}"));
@@ -766,6 +827,9 @@ mod walk_tests {
             for r in &rows {
                 let side: i32 = r.get(0);
                 end = r.get(1);
+                if side == 0 {
+                    continue;
+                }
                 let key: String = r.get(2);
                 let previous = seen[(side - 1) as usize].insert(key.clone(), page);
                 assert_eq!(previous, None, "side {side} read {key:?} twice");
@@ -850,28 +914,36 @@ mod walk_tests {
             pk.nullable = c.nullable;
         }
         let full = [
-            keys(&client, &template, "src").await,
-            keys(&client, &template, "tgt").await,
+            keys(&client, &template, "src", "true").await,
+            keys(&client, &template, "tgt", "true").await,
         ];
         assert!(
             full[0] != full[1],
             "seed {seed} plants no divergence: {src:?} {tgt:?}"
         );
-        for limit in [1, 2, 3, 4, 7, 1000] {
-            let seen = walk(&mut client, &template, limit).await;
-            for side in 0..2 {
-                let read: BTreeSet<String> = seen[side].keys().cloned().collect();
-                assert_eq!(
-                    read, full[side],
-                    "side {side} at limit {limit}, seed {seed}"
-                );
-            }
-            for (key, page) in &seen[0] {
-                if let Some(other) = seen[1].get(key) {
+        let windows = std::iter::once(None).chain(KEPT.map(Some));
+        for window in windows {
+            let full = match window {
+                None => full.clone(),
+                Some(kept) => [keys(&client, &template, "src", kept).await, full[1].clone()],
+            };
+            for limit in [1, 2, 3, 4, 7, 1000] {
+                let seen = walk(&mut client, &template, limit, window).await;
+                for side in 0..2 {
+                    let read: BTreeSet<String> = seen[side].keys().cloned().collect();
                     assert_eq!(
-                        page, other,
-                        "{key:?} read on two pages at limit {limit}, seed {seed}"
+                        read, full[side],
+                        "side {side} at limit {limit}, window {window:?}, seed {seed}"
                     );
+                }
+                for (key, page) in &seen[0] {
+                    if let Some(other) = seen[1].get(key) {
+                        assert_eq!(
+                            page, other,
+                            "{key:?} read on two pages at limit {limit}, window {window:?}, \
+                             seed {seed}"
+                        );
+                    }
                 }
             }
         }

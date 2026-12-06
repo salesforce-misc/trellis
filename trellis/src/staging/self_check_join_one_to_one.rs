@@ -50,8 +50,9 @@
 //!
 //! Cost: `t`, `r` and `m` range-scan the source's primary key index and
 //! probe the ledger by its primary key (`t` also each position's table by
-//! its join key); `ro` and `mo` look a page of ledger keys up in the source
-//! by primary key; `d` reads and counts `M`'s entries by its join-key index.
+//! its join key, for its window of `a` rows only); `ro` and `mo` look a page
+//! of ledger keys up in the source by primary key; `d` reads and counts
+//! `M`'s entries by its join-key index.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -229,20 +230,64 @@ impl Side {
     /// with no unapplied change, the row before its unapplied changes
     /// otherwise (no row if there was none), as a derived table's body.
     fn applied(&self, ring: &Ring<'_>) -> String {
+        let [live, pending] = self.applied_branches(ring);
+        format!("({live} union all {pending})")
+    }
+
+    /// [`Self::applied`]'s two branches: the live rows of the keys with no
+    /// unapplied change, and the row before the unapplied changes of the
+    /// others.
+    ///
+    /// The live branch's test is a `not in`, which Postgres runs as one
+    /// hashed subplan. The ring's CTEs are estimated at a row or two, so a
+    /// `not exists` under a `limit` plans as a nested loop that scans every
+    /// pending key once per source row. Without a `NULL` in the list, the
+    /// `not in` is that `not exists`.
+    fn applied_branches(&self, ring: &Ring<'_>) -> [String; 2] {
         let pend = ring.pend_cte();
-        format!(
-            "(select {s} from {ident} s \
-              where not exists (select 1 from {pend} p where p.__k = {skey}) \
-              union all \
-              select {r} from {pend} p \
-              cross join lateral {image} \
-              where jsonb_typeof(p.__i) = 'object')",
-            s = ring.columns.select("s"),
-            r = ring.columns.select("r"),
-            ident = self.ident,
-            skey = ddl::pk_key_sql_expr(&self.pk, Some("s")),
-            image = ring.record("p.__i", "r"),
-        )
+        [
+            format!(
+                "select {s} from {ident} s \
+                 where {skey} not in (select p.__k from {pend} p where p.__k is not null)",
+                s = ring.columns.select("s"),
+                ident = self.ident,
+                skey = ddl::pk_key_sql_expr(&self.pk, Some("s")),
+            ),
+            format!(
+                "select {r} from {pend} p \
+                 cross join lateral {image} \
+                 where jsonb_typeof(p.__i) = 'object'",
+                r = ring.columns.select("r"),
+                image = ring.record("p.__i", "r"),
+            ),
+        ]
+    }
+
+    /// The first `$1` rows of [`Self::applied`] past `keyset`'s cursor, in
+    /// its order, with their key as `__k` and its columns as `__c0…`
+    /// ([`Keyset::select_carried`]): a [`Keyset::side`]'s body. Each branch
+    /// is ordered and limited on its own, so the live one is a range scan of
+    /// the source's primary key. Over the union, with joins on top, Postgres
+    /// plans the branches for their total cost and sorts every row past the
+    /// cursor.
+    fn applied_window(&self, ring: &Ring<'_>, keyset: &Keyset) -> String {
+        let refs = keyset.refs(None);
+        let carried = keyset.select_carried(&refs);
+        let order = keyset.order_by(&refs);
+        let key = ddl::pk_key_sql_expr(keyset.columns(), None);
+        keyset.side(&refs, |cond| {
+            let branches: Vec<String> = self
+                .applied_branches(ring)
+                .iter()
+                .map(|branch| {
+                    format!("(select * from ({branch}) w where {cond} order by {order} limit $1)")
+                })
+                .collect();
+            format!(
+                "select {key} as __k{carried}, w.* from ({}) w order by {order} limit $1",
+                branches.join(" union all ")
+            )
+        })
     }
 
     /// The name of a divergence's column in this side's ledger.
@@ -342,17 +387,18 @@ impl Audit<'_> {
         Ok(collations)
     }
 
-    /// The expected target: each `a` row as `R` has applied it, with the fields
+    /// The expected target of the `a` rows `rows` (a CTE of rows of
+    /// [`Side::applied`], `a` as `R` has applied it): each with the fields
     /// of the row on its key at each position, as that position's `M` has
     /// applied it, the newest live entry's when a key has several (a derived
     /// table named `e`, its columns `a`'s primary key's and `__f<i>` for each
     /// field). `on_collations` is [`Self::on_collations`].
     fn expected_target(
         &self,
+        rows: &str,
         pk: &[PrimaryKeyColumn],
         on_collations: &[Vec<Option<String>>],
     ) -> String {
-        let a_ring = self.a.ring(self.id());
         let mut columns: Vec<String> = pk
             .iter()
             .map(|c| format!("a.{n} as {n}", n = quote_ident(&c.name)))
@@ -402,9 +448,8 @@ impl Audit<'_> {
             .as_ref()
             .map_or_else(String::new, |p| format!(" where ({p}) is true"));
         format!(
-            "(select {columns} from {a_applied} a {laterals}{filter}) e",
+            "(select {columns} from {rows} a {laterals}{filter}) e",
             columns = columns.join(", "),
-            a_applied = self.a.applied(&a_ring),
             laterals = laterals.join(" "),
         )
     }
@@ -412,12 +457,17 @@ impl Audit<'_> {
     /// The statement of a page of the target part. `$1` is the page's limit.
     /// Each row is `(side, page_end, key, values)`: side 1 the expected target,
     /// 2 the persisted one, 3 a key the page can't vouch for, 4 every key.
+    ///
+    /// The page's `a` rows are a window, the first `$1` of `a` as `R` has
+    /// applied it past the cursor, and only they are joined: an `INNER`
+    /// miss or the `WHERE` drops some, so the window, not the expected
+    /// rows, says the page is full ([`Keyset::ranked_in_window`]).
     fn target_sql(&self, keyset: &Keyset, on_collations: &[Vec<Option<String>>]) -> String {
         let refs = keyset.refs(None);
         let carried = keyset.select_carried(&refs);
         let order = keyset.order_by(&refs);
         let key = ddl::pk_key_sql_expr(keyset.columns(), None);
-        let expected = self.expected_target(keyset.columns(), on_collations);
+        let expected = self.expected_target("__win", keyset.columns(), on_collations);
         let recomputed_values: Vec<String> = (0..self.fields.len())
             .map(|i| format!("__f{i}::text"))
             .collect();
@@ -427,15 +477,17 @@ impl Audit<'_> {
             .map(|f| format!("{}::text", quote_ident(&f.name)))
             .collect();
         let target = ddl::qualified_target_table_ident(&self.def.target_table);
-        let side = |from: &str, values: &[String]| {
-            keyset.side(&refs, |cond| {
-                format!(
-                    "select {key} as __k{carried}, array[{}]::text[] as __v from {from} \
-                     where {cond} order by {order} limit $1",
-                    values.join(", ")
-                )
-            })
-        };
+        let persisted = keyset.side(&refs, |cond| {
+            format!(
+                "select {key} as __k{carried}, array[{}]::text[] as __v from {target} \
+                 where {cond} order by {order} limit $1",
+                persisted_values.join(", ")
+            )
+        });
+        let recomputed = format!(
+            "select {key} as __k{carried}, array[{}]::text[] as __v from {expected}",
+            recomputed_values.join(", ")
+        );
         let a_ring = self.a.ring(self.id());
         let b_rings: Vec<(Ring<'_>, &Side)> = self
             .joined
@@ -458,16 +510,17 @@ impl Audit<'_> {
                 )
             })
             .collect();
-        keyset.ranked(
+        keyset.ranked_in_window(
             &format!(
-                "{a_ctes}{b_ctes}recomputed as materialized ({recomputed}), \
+                "{a_ctes}{b_ctes}__win as materialized ({window}), \
+                 recomputed as materialized ({recomputed}), \
                  persisted as materialized ({persisted}), ",
                 a_ctes = a_ring.one_to_one_ctes(&self.a.ledger),
-                recomputed = side(&expected, &recomputed_values),
-                persisted = side(&target, &persisted_values),
+                window = self.a.applied_window(&a_ring, keyset),
             ),
+            "__win",
             &[(1, "recomputed"), (2, "persisted")],
-            &[1, 2],
+            &[2],
             &format!(
                 " union all select 3, page.page_end, u.__k, null::text[] \
                     from page, ({a_unc}) u \
@@ -788,6 +841,8 @@ fn read_pages(
             return Err(super::self_check::null_key(target));
         };
         match row.get::<_, i32>(0) {
+            // The page's end alone ([`Keyset::ranked_in_window`]).
+            0 => {}
             3 => {
                 uncertain.keys.insert(key);
             }
@@ -827,6 +882,38 @@ async fn target_page(
         divergences: diff.divergences,
         uncertain,
     })
+}
+
+/// The plan of a page of the target part after the key text `after`, with
+/// sequential scans disabled ([`super::self_check::explain_page`]).
+#[cfg(any(test, feature = "internals"))]
+pub(super) async fn explain_target(
+    pool: &Pool,
+    def: &Definition,
+    pk: &[PrimaryKeyColumn],
+    after: Option<&str>,
+    limit: i64,
+    executed: bool,
+) -> Result<String, SelfCheckError> {
+    let audit = build(pool, def, pk, &HashSet::new()).await?;
+    let mut client = pool.get().await?;
+    let mut keyset = Keyset::resolve(&client, pk).await?;
+    keyset.set_cursor(after)?;
+    let sql = audit.target_sql(&keyset, &audit.on_collations(&client).await?);
+    let txn = client.transaction().await?;
+    txn.batch_execute("set local enable_seqscan to off").await?;
+    let rows = txn
+        .query(
+            format!("{} {sql}", super::self_check::explain_verb(executed)).as_str(),
+            &[&limit],
+        )
+        .await?;
+    txn.rollback().await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// A cell of `side`'s ledger on `key`.

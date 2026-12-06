@@ -1274,9 +1274,9 @@ async fn image_columns(
 }
 
 /// The plan of [`compare_once`]'s statement for `target_table`'s page after
-/// `after`, as `explain`'s text, with sequential scans disabled so that a
-/// table still read by one is a table no index can serve. For tests of the
-/// plan's shape.
+/// `after` (a 1-1 `JOIN`'s target part's), as `explain`'s text, with
+/// sequential scans disabled so that a table still read by one is a table no
+/// index can serve. For tests of the plan's shape.
 #[cfg(any(test, feature = "internals"))]
 pub async fn explain_page(
     pool: &Pool,
@@ -1331,6 +1331,12 @@ async fn explain_page_with(
         .await;
     }
     let pk = walk_key(pool, &def).await?;
+    if crate::defs::join::is_one_to_one(&def.def) {
+        return super::self_check_join_one_to_one::explain_target(
+            pool, &def, &pk, after, limit, executed,
+        )
+        .await;
+    }
     let comparable: Vec<&FieldDef> = def.def.fields.iter().collect();
     let mut client = pool.get().await?;
     let mut keyset = Keyset::resolve(&client, &pk).await?;

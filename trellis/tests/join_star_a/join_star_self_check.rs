@@ -530,3 +530,155 @@ async fn an_uncertain_key_at_any_position_leaves_every_key_uncertain() {
         );
     }
 }
+
+// ------------------------------------------------- the target part's window
+
+/// `n` `a` rows of `shape`, every key column of row `i` on `i % 7`, and at
+/// each position a `b{p}` row on keys 1 to 5: rows on keys 0 and 6 match
+/// nowhere.
+fn wide_seed(shape: Shape, n: i32) -> String {
+    let keys: Vec<String> = shape.all().map(|p| format!("k{p}")).collect();
+    let values: Vec<String> = shape.all().map(|_| "i % 7".to_string()).collect();
+    let mut seed = vec![format!(
+        "insert into public.a (id, {keys}, x, y) \
+         select i, {values}, 10 * i, 'a' || i from generate_series(1, {n}) i",
+        keys = keys.join(", "),
+        values = values.join(", "),
+    )];
+    for p in shape.all() {
+        seed.push(format!(
+            "insert into public.b{p} select k, k, {p}00 + k, 'p{p}_' || k \
+             from generate_series(1, 5) k"
+        ));
+    }
+    seed.join("; ")
+}
+
+/// A walk of `target`'s target part alone at `limit`, without waiting for
+/// the pipeline: the divergences and its pages.
+async fn target_walk(d: &Driver, target: &str, limit: i64) -> (Vec<Divergence>, usize) {
+    let mut after = None;
+    let (mut found, mut pages) = (Vec::new(), 0);
+    loop {
+        let page = compare_page(d.pool(), target, SelfCheckScope { after, limit })
+            .await
+            .expect("a page of the target part");
+        assert!(
+            !page.uncertain_all && page.uncertain_keys.is_empty(),
+            "{target} at {limit}"
+        );
+        found.extend(page.divergences);
+        pages += 1;
+        assert!(pages <= 100, "{target} at {limit}: the walk doesn't end");
+        match page.next_after {
+            Some(next) if next.starts_with("t:") => after = Some(next),
+            next => {
+                assert_eq!(next.as_deref(), Some("r"), "{target} at {limit}");
+                found.sort_by_key(|d| format!("{d:?}"));
+                return (found, pages);
+            }
+        }
+    }
+}
+
+/// A star's target page reads a window of `a` by a range scan of its
+/// primary key and runs each position's lateral over that window only, with
+/// sequential scans disabled.
+#[tokio::test]
+async fn a_star_target_page_joins_only_its_window_of_a() {
+    let stars = N3.stars();
+    let d = star::start_seeded(&stars, &wide_seed(N3, 400)).await;
+    d.ctl
+        .batch_execute("analyze public.a; analyze public.b1; analyze public.b2")
+        .await
+        .expect("analyze");
+    for star in stars {
+        for after in [None, Some("100")] {
+            let explained = trellis::staging::self_check::explain_page_executed(
+                d.pool(),
+                &star.target(),
+                after,
+                3,
+            )
+            .await
+            .expect("explain the page");
+            crate::support::plans::assert_page_bounded(&explained, 3);
+            assert!(explained.contains("a_pkey"), "{}\n{explained}", star.name());
+        }
+    }
+}
+
+/// With changes to `a` not applied yet, a star's target page reads the
+/// pending keys once, not once per window row: a nested loop over them
+/// costs the window times the ring's backlog.
+#[tokio::test]
+async fn a_star_target_page_reads_the_pending_keys_once() {
+    let stars = N3.stars();
+    let d = star::start_seeded(&stars, &wide_seed(N3, 400)).await;
+    d.ctl
+        .batch_execute("analyze public.a; analyze public.b1; analyze public.b2")
+        .await
+        .expect("analyze");
+    d.user()
+        .await
+        .batch_execute("update public.a set x = x + 1 where id % 4 = 0")
+        .await
+        .expect("pending changes");
+    for star in stars {
+        for after in [None, Some("100")] {
+            let explained = trellis::staging::self_check::explain_page_executed(
+                d.pool(),
+                &star.target(),
+                after,
+                3,
+            )
+            .await
+            .expect("explain the page");
+            crate::support::plans::assert_read_once(&explained, "__a_pend");
+        }
+    }
+}
+
+/// A star with a `WHERE` that drops `a` rows 3 to 15, over rows that match
+/// nowhere every seventh key: its target part takes one page per `limit` of
+/// `a`'s forty rows and one that finds the end, and a row planted in the
+/// dropped run or past `a`'s last key (more than a page of them) is reported
+/// at every page size.
+#[tokio::test]
+async fn a_sparse_star_target_pages_by_a_window_of_a() {
+    let stars: Vec<Star> = N3
+        .stars()
+        .into_iter()
+        .map(|star| star.filtered("a.x < 30 OR a.x > 150"))
+        .collect();
+    let d = star::start_seeded(&stars, &wide_seed(N3, 40)).await;
+    let extra = |key: &str| Divergence::ExtraRow {
+        key: key.to_string(),
+    };
+    for star in stars {
+        let t = star.target();
+        for limit in [1, 2, 3, 7, 1000] {
+            let (found, pages) = target_walk(&d, &t, limit).await;
+            assert_eq!(found, Vec::new(), "{} at {limit}", star.name());
+            assert_eq!(pages, 40 / limit as usize + 1, "{} at {limit}", star.name());
+        }
+        // Past `a`'s last key, more rows than a page holds: the target's
+        // side alone bounds those pages.
+        let plant = format!(
+            "insert into {t} (id) values (8); \
+             insert into {t} (id) select i from generate_series(41, 48) i"
+        );
+        d.ctl.batch_execute(&plant).await.expect("plant");
+        let mut planted: Vec<Divergence> = std::iter::once(8)
+            .chain(41..=48)
+            .map(|id| extra(&id.to_string()))
+            .collect();
+        planted.sort_by_key(|d| format!("{d:?}"));
+        for limit in [1, 2, 3, 7, 1000] {
+            let (found, _) = target_walk(&d, &t, limit).await;
+            assert_eq!(found, planted, "{} at {limit}", star.name());
+        }
+        let undo = format!("delete from {t} where id = 8 or id > 40");
+        d.ctl.batch_execute(&undo).await.expect("undo");
+    }
+}

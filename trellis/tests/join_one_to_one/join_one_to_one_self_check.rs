@@ -1301,3 +1301,246 @@ async fn an_unread_not_null_domain_column_fails_no_read_of_an_image() {
     d.drain(batch, "pending").await;
     assert_clean(&d, "after the pending changes are applied").await;
 }
+
+// ------------------------------------------------- the target part's window
+
+/// Forty `a` rows `a01` to `a40` whose `INNER` misses and `WHERE` drops each
+/// span several pages: `a01`–`a12` on key 0 (no `b` row), `a21`–`a30` on
+/// `NULL`, the rest matched. `jw` keeps `r` below 3 or above 15, so it drops
+/// `a03`–`a15`.
+const SPARSE: &str = "insert into public.a \
+                          select 'a' || lpad(i::text, 2, '0'), \
+                                 case when i <= 12 then 0 \
+                                      when i between 21 and 30 then null \
+                                      else (i % 6 + 1) * 10 end, \
+                                 i, 's' || i \
+                          from generate_series(1, 40) i; \
+                      insert into public.b select i, i * 10, i * 100, 'k' || i \
+                          from generate_series(1, 6) i";
+
+/// `jl` and `ji` ([`Kind`]), and `jw`: `jl` with a `WHERE`.
+const WINDOWED: [&str; 3] = ["public.jl", "public.ji", "public.jw"];
+
+async fn start_sparse() -> Driver {
+    let filtered = "TRANSFORM jw FROM public.a LEFT JOIN public.b ON a.k = b.k \
+                    SELECT a.r + COALESCE(b.img, 0) AS total, b.k0 AS k0, a.s AS s \
+                    WHERE a.r < 3 OR a.r > 15";
+    let (left, inner) = (Kind::Left.definition(), Kind::Inner.definition());
+    Driver::start(
+        &format!("{DDL}; {SPARSE}"),
+        &columns(),
+        &[&left, &inner, filtered],
+        &["public.a", "public.b"],
+    )
+    .await
+}
+
+/// What a walk of the target part alone found, without waiting for the
+/// pipeline: the divergences, its pages, and whether any page couldn't
+/// vouch for a key.
+async fn target_walk(d: &Driver, target: &str, limit: i64) -> (Vec<Divergence>, usize, bool) {
+    let mut after = None;
+    let (mut found, mut pages, mut unsure) = (Vec::new(), 0, false);
+    loop {
+        let page = compare_page(d.pool(), target, SelfCheckScope { after, limit })
+            .await
+            .expect("a page of the target part");
+        found.extend(page.divergences);
+        unsure |= page.uncertain_all || !page.uncertain_keys.is_empty();
+        pages += 1;
+        assert!(pages <= 100, "{target} at {limit}: the walk doesn't end");
+        match page.next_after {
+            Some(next) if next.starts_with("t:") => after = Some(next),
+            next => {
+                assert_eq!(next.as_deref(), Some("r"), "{target} at {limit}");
+                return (sorted(found), pages, unsure);
+            }
+        }
+    }
+}
+
+/// A page's `a` rows are the window it joins, so the window bounds the page:
+/// every target takes one page per `limit` of `a`'s forty rows and one that
+/// finds the end, however many rows the `INNER` misses and the `WHERE` drop.
+/// The pages of `ji` over `a01`–`a12` and of `jw` over `a03`–`a15` compare
+/// no row and still advance.
+#[tokio::test]
+async fn the_target_part_pages_by_a_window_of_a_however_sparse_the_target() {
+    let d = start_sparse().await;
+    for target in WINDOWED {
+        for limit in [1, 2, 3, 7, 1000] {
+            let (found, pages, unsure) = target_walk(&d, target, limit).await;
+            assert_eq!(found, Vec::new(), "{target} at {limit}");
+            assert!(!unsure, "{target} at {limit}");
+            // A last window that is full, at limits 1 and 2, ends on `a40`:
+            // the page after it finds the end.
+            let expected = 40 / limit as usize + 1;
+            assert_eq!(pages, expected, "{target} at {limit}");
+        }
+    }
+    assert_eq!(
+        d.rows("select count(*)::text from public.ji").await,
+        ["(18)"]
+    );
+    assert_eq!(
+        d.rows("select count(*)::text from public.jw").await,
+        ["(27)"]
+    );
+}
+
+/// A divergence planted in each region of a sparse target is reported
+/// exactly, at every page size: in an `INNER` miss's run, in the `WHERE`'s,
+/// between two `a` keys, on a page's first and last key, and past `a`'s last
+/// key, where the window is empty and the target alone has rows, more than
+/// a page's.
+#[tokio::test]
+async fn a_divergence_in_each_region_of_a_sparse_target_is_reported() {
+    let d = start_sparse().await;
+    let missing = |key: &str| Divergence::MissingRow {
+        key: key.to_string(),
+    };
+    let extra = |key: &str| Divergence::ExtraRow {
+        key: key.to_string(),
+    };
+    let plants = [
+        // An extra row in each run of rows the target doesn't hold, and
+        // between two of `a`'s keys.
+        (
+            "public.ji",
+            "insert into public.ji values ('a05', 5, 'x', 's5'), ('a055', 1, 'x', 'y')",
+            "delete from public.ji where id in ('a05', 'a055')",
+            vec![extra("a05"), extra("a055")],
+        ),
+        (
+            "public.jw",
+            "insert into public.jw values ('a10', 10, null, 's10')",
+            "delete from public.jw where id = 'a10'",
+            vec![extra("a10")],
+        ),
+        // A run's first and last matched row, after the misses.
+        (
+            "public.ji",
+            "update public.ji set total = total + 1 where id in ('a13', 'a40'); \
+             delete from public.ji where id = 'a31'",
+            "update public.ji set total = total - 1 where id in ('a13', 'a40'); \
+             insert into public.ji values ('a31', 31 + 200, 'k2', 's31')",
+            vec![
+                cell("a13", "total", Some("214"), Some("213")),
+                cell("a40", "total", Some("541"), Some("540")),
+                missing("a31"),
+            ],
+        ),
+        // Past `a`'s last key, and `a`'s last row gone from the target.
+        (
+            "public.jl",
+            "insert into public.jl values ('zz', 1, 'x', 'y'); \
+             delete from public.jl where id = 'a40'",
+            "delete from public.jl where id = 'zz'; \
+             insert into public.jl values ('a40', 40 + 500, 'k5', 's40')",
+            vec![extra("zz"), missing("a40")],
+        ),
+        // More rows past `a`'s last key than a page holds: the target's side
+        // alone bounds those pages.
+        (
+            "public.jw",
+            "insert into public.jw select 'zz' || i, 1, 'x', 'y' from generate_series(1, 8) i",
+            "delete from public.jw where id like 'zz%'",
+            (1..=8).map(|i| extra(&format!("zz{i}"))).collect(),
+        ),
+    ];
+    for (target, plant, undo, expected) in plants {
+        write(&d, plant).await;
+        let expected = sorted(expected);
+        for limit in [1, 2, 3, 7, 1000] {
+            let (found, _, _) = target_walk(&d, target, limit).await;
+            assert_eq!(found, expected, "{target} at {limit}: {plant}");
+        }
+        write(&d, undo).await;
+        for limit in [1, 2, 3, 1000] {
+            let (found, _, _) = target_walk(&d, target, limit).await;
+            assert_eq!(found, Vec::new(), "{target} at {limit}: {undo}");
+        }
+    }
+}
+
+/// Changes not applied yet whose keys fall inside a window, on its edges and
+/// past `a`'s last key are subtracted from the window's rows: a deleted row
+/// stays in it, an inserted one stays out, and a row that moves keeps its
+/// applied key. A planted divergence beside them is still reported exactly.
+#[tokio::test]
+async fn pending_changes_on_a_windows_keys_are_subtracted() {
+    let mut d = start_sparse().await;
+    for sql in [
+        // At limit 2 a window is `(a12, a14]`, and `(a13, a16]` at 3.
+        "delete from public.a where id = 'a14'",
+        "update public.a set k = 0 where id = 'a13'",
+        "update public.a set k = 30, r = 4 where id = 'a16'",
+        "insert into public.a values ('a135', 20, 135, 's135')",
+        // Past the last key, and the last key itself.
+        "insert into public.a values ('a41', 20, 41, 's41')",
+        "delete from public.a where id = 'a40'",
+        // In the `INNER` misses' run: a row gains its match.
+        "update public.a set k = 10 where id = 'a05'",
+    ] {
+        write(&d, sql).await;
+    }
+    for target in WINDOWED {
+        for limit in [1, 2, 3, 7, 1000] {
+            let (found, _, unsure) = target_walk(&d, target, limit).await;
+            assert_eq!(found, Vec::new(), "{target} at {limit}");
+            assert!(!unsure, "{target} at {limit}");
+        }
+    }
+    write(&d, "update public.ji set k0 = 'x' where id = 'a14'").await;
+    for limit in [1, 2, 3, 1000] {
+        let (found, _, _) = target_walk(&d, "public.ji", limit).await;
+        assert_eq!(
+            found,
+            vec![cell("a14", "k0", Some("x"), Some("k3"))],
+            "{limit}"
+        );
+    }
+    write(&d, "update public.ji set k0 = 'k3' where id = 'a14'").await;
+    let batch = d.seal().await;
+    d.drain(batch, "pending").await;
+    for target in WINDOWED {
+        for limit in [2, 1000] {
+            let (found, _, _) = target_walk(&d, target, limit).await;
+            assert_eq!(found, Vec::new(), "{target} at {limit}, applied");
+        }
+    }
+}
+
+/// A page of the target part reads a window of `a` by a range scan of its
+/// primary key and joins only that window: no node reads `a` past the
+/// window or runs a lateral more than once per window row, with sequential
+/// scans disabled. Paging the join of every `a` row past the cursor and
+/// sorting it fails this.
+#[tokio::test]
+async fn a_target_page_joins_only_its_window_of_a() {
+    let mut d = start(true).await;
+    step(
+        &mut d,
+        "insert into public.a select 'b' || lpad(i::text, 4, '0'), (i % 7) * 10, i, 's' \
+         from generate_series(1, 400) i",
+    )
+    .await;
+    d.ctl
+        .batch_execute("analyze public.a; analyze public.b")
+        .await
+        .expect("analyze");
+    for kind in KINDS {
+        for after in [None, Some("a10"), Some("b0100")] {
+            let explained = trellis::staging::self_check::explain_page_executed(
+                d.pool(),
+                &kind.target(),
+                after,
+                3,
+            )
+            .await
+            .expect("explain the page");
+            crate::support::plans::assert_page_bounded(&explained, 3);
+            assert!(explained.contains("a_pkey"), "{kind:?}\n{explained}");
+        }
+    }
+}
