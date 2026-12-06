@@ -241,18 +241,60 @@ What it does there is one append. The mechanism is
 
 ### The seal fence under application writers
 
-The ring, the two-phase seal and its fence
+A batch is a fence window, not a slot. The ring keeps its four slots,
+append-only writes and `TRUNCATE` reclaim
 ([stage 02](../staging-and-claiming/02-the-staging-ring.md),
-[stage 03](../staging-and-claiming/03-sealing-and-the-fence.md)) carry over.
-A ring writer is the application, at whatever isolation level it chose.
+[stage 03](../staging-and-claiming/03-sealing-and-the-fence.md)). A ring
+writer is the application, at whatever isolation level it chose.
 
+- **Must:** a seal is one transaction that records a fence. The statement
+  that fences the active registry row takes its snapshot `S_k` and sizes the
+  batch over its window; the transaction then inserts the next active row.
+  Batch *k* is every ring row, in any slot, visible in `S_k` and not in
+  `S_{k-1}`. A seal needs no free slot and waits for no writer. *Evidence:*
+  in my model of the ring, fence-window batches applied every committed
+  change exactly once through long transactions, `ACCESS SHARE` holds and
+  stuck batches, and drain lag stayed at its unstalled p99 under each.
+- **Must:** every ring slot has one btree index, on `row_txid`, and every
+  reader of a batch finds the batch's rows in a slot through it. It reads
+  `row_txid` from `xmax` of the previous fence up to `xmax` of its own, plus
+  the xids in flight at the previous fence as literals, and checks each
+  row's visibility in the two fences. *Evidence:* in a 15M-row slot a batch
+  read took 1–3 ms through the index and 300–460 ms by sequential scan.
+  Reading by block ranges recorded at each fence lost rows in the model and
+  in Trellis, because Postgres can place a row written after a fence below
+  the fence's block count.
+- A batch sealed by a release before 0.5.0, and the batch that is active
+  when 0.5.0 claims the instance, keep the both-slots read they were written
+  under: every row of the batch's own slot that its fence shows, and none of
+  the slot the next batch owns. *Evidence:* a transaction that wrote on both
+  sides of an old seal's mirror set has one row in each of two batches, so
+  no fence window describes them; reading such batches as plain windows lost
+  and doubled rows in my model.
 - **Must:** the writer reads the active slot through the sequence mirror,
-  which the seal sets before its `xmax` bump, and its xid is assigned in the
-  same statement as that read. *Evidence:* `REPEATABLE READ` and
-  `SERIALIZABLE` writers across seals read a pointer two flips old from the
-  table, and their rows landed in a slot no batch would read.
-- **Must:** the truncate barrier decides `has_truncate` after the batch's
-  contents are fixed.
+  and its xid is assigned in the same statement as that read. *Evidence:*
+  `REPEATABLE READ` and `SERIALIZABLE` writers across flips read a pointer
+  two flips old from the table, and their rows landed in a slot no batch
+  would read.
+- **Must:** rotation and reclaim are decoupled from the seal. The pointer
+  rotates on the maintenance tick when the next slot is free and the active
+  slot holds a row and has been active for `ring_rotate_age`. The flip comes
+  first, then the mirror set guarded on the pointer, then the rotation's xid
+  in its own transaction. A slot that is not free defers rotation and
+  refuses nothing. A slot is truncated once the drained prefix's fence has
+  `xmin` above its rotation xid. *Evidence:* a committed row was truncated
+  before any batch took it in three cases: with the xid taken before the
+  mirror set, with the mirror set unguarded, and with the truncate not
+  waiting for that `xmin`.
+- **Must:** the truncate barrier decides `has_truncate` over the whole
+  fenced window, every slot, in the sealing statement.
+- **Must:** a quiet ring seals while a committed ring row is visible in no
+  fence, and then stops. *Evidence:* a writer with the newest xid, open while
+  a fence was taken, was in neither the fence nor its in-progress list; a
+  test by change id alone never sealed it.
+- **Must:** fences below the contiguous drained prefix may be deleted; the
+  prefix's own fence and every fence above it are kept. Deleting a fence is
+  never tied to truncating a slot.
 - **Per-key order is `(lsn, change_id)`**, with the `lsn` read in the
   trigger. Cross-key commit order is not available from triggers and, under
   I3, not needed. *Evidence:* with concurrent writers on one key per-key
@@ -311,8 +353,8 @@ state that orders its writes. A 1-1 target owns it per member row
 
 **Decision point.** An aggregate target keeps its ordering state per group,
 not per source row. Each group carries hidden partials, its basis (the
-`pg_snapshot` of the last absolute write to it) and its stamp (the newest
-segment that snapshot saw). Live changes reach it only as signed deltas
+`pg_snapshot` of the last absolute write to it) and its stamp (one past the
+newest segment that snapshot saw, R5). Live changes reach it only as signed deltas
 computed from captured images; absolute writes reach it only through the
 group lock. Maintaining it reads the source on the hot path in one case
 only: a retraction that removes a group's current `MIN` or `MAX` re-reads
@@ -441,8 +483,8 @@ extremes matched a fresh `GROUP BY` in all 680 soak runs.
 - **Must (Rx5, the probe, I1 for extremes):** the probe runs in the page's
   transaction, after its lock statement and its apply, and one statement
   takes the snapshot and the newest segment, re-reads the group's extremes
-  and writes the snapshot as `xbasis` and the segment as `xstamp`
-  ([the probe](../staging-and-claiming/group-basis.md#a-page)). A probe read
+  and writes the snapshot as `xbasis` and the segment plus one as `xstamp`
+  (R5; [the probe](../staging-and-claiming/group-basis.md#a-page)). A probe read
   before the lock misses a change another page applied in between; in my
   model that mutation was wrong.
 - **Must (Rx6, absolute writes):** a build, rebuild, recompute, release and
@@ -562,8 +604,13 @@ image-less change names.
   partials, the basis and the stamp are then one later statement
   ([ADR-0028](0028-locking-and-writing.md), I1). A fresh build's insert of a
   group that has no row is I1's one exception for a group.
-- **Must (R5):** the stamp's segment is read in the same statement as the
-  snapshot, or after it, never before.
+- **Must (R5):** the stamp is the newest segment read in the same statement
+  as the snapshot, plus one. This holds for every absolute write's stamp,
+  a 1-1 Re-derive's and an extreme's `xstamp` included. *Evidence:* a change
+  committed between a fence's capture and its seal's commit is in the next
+  batch, while a snapshot taken in that gap sees the fenced segment as the
+  newest. In my model a zero group stamped without the `+ 1` was collected,
+  and the change was then counted again.
 - **Must (R6):** a recompute is never a single `UPDATE … FROM (GROUP BY)`
   with no prior lock statement.
 - **Must (R8):** each producer states the groups it covers, and covers every
@@ -787,6 +834,13 @@ took 0.28 s and 11 MB of WAL with one `GROUP BY` per partition, against
   the caller's commit, and a ring row's `origin_lsn` is the trigger's
   pre-commit insert position
   ([stage 07](../staging-and-claiming/07-convergence-and-await.md#watermark-tokens)).
+- **Must:** a ring row is pending while it is not visible in the drained
+  prefix's fence and its owner, the first fence after the prefix that sees
+  it, is not yet taken or has not applied it. The capture gate,
+  `self_check`, pages and gauges ask this one question per row, and await
+  asks it by batch. *Evidence:* in my model an awaiter without the
+  missing-owner term reported a false `converged` 188 times in the soak; with
+  it, none.
 - **Must:** three stored statuses: `waiting_to_backfill` (registered, chunk
   plan not yet written; normally momentary), `backfilling` (applying, chunks
   outstanding), `live`. Plus `paused` and `quarantined` from
@@ -803,8 +857,8 @@ took 0.28 s and 11 MB of WAL with one `GROUP BY` per partition, against
   ([stage 05](../staging-and-claiming/05-apply-and-exactly-once-deltas.md#the-ledger)).
 - **Must (R4, I4 per group):** a group whose partials are all zero and that
   has a basis stays until the contiguous drained prefix passes its stamp,
-  and its `xstamp` too (Rx7). Only an absolute write sets the stamp: the
-  newest segment holding a change its snapshot saw (R5). A zero group with
+  and its `xstamp` too (Rx7). Only an absolute write sets the stamp: one
+  past the newest segment its snapshot saw (R5). A zero group with
   no basis may go at once, except under a build; a group with any non-zero
   partial is never collected, whatever its row count. The GC never waits on
   a page or a recompute
@@ -887,9 +941,10 @@ combination of values a reader sees
 
 - **Must (R9, the barrier holds on both sides):** a source `TRUNCATE` stages
   one truncate row, and its page waits for every earlier page of its table
-  and every later page waits for it. It passes the same claim check as any
-  page. Sealed segments are planned strictly in order, or the barrier is
-  evaluated when a page is claimed, not when it is planned. *Evidence:* in my
+  and every later page of its table waits for it. It passes the same claim check as any
+  page. Segments are fenced and claimed in `seg_seq` order, and the barrier
+  is evaluated per table, at batch grain, when a page is claimed, not when it
+  is planned. *Evidence:* in my
   group-basis model the floor alone let a page that had locked its groups
   before the wipe, and read the floor before it was raised, re-create counts
   the wipe had removed; a planner that could plan a segment before its
@@ -985,6 +1040,8 @@ Each alternative below is recorded with the number that rejected it.
 | **Fixing the build's cost by chunk size.** | I ran 10x larger chunks and they left 2.0x the time and 3.7x the WAL. |
 | **Resolve every image-less trigger into an image at staging time**, so Phase 2 never reads live state. | Under trigger capture the only image-less change is a delete, and every other image-less producer is an enumeration this ADR replaces with Re-derive or a recompute under lock. What this leaves untouched on a 1-1 target is out-of-order parallel batches for one key, which needs `applied_lsn`, not images. A resolver on the seal path is itself a live read racing the drains. |
 | **Serialize absolute writes per target** through one writer or one advisory lock. | Does not fix identity: a serialized write still reads live state ahead of pending deltas and still needs a horizon. Serializes the build, the largest producer of absolute writes, which is already CPU-bound on eight workers at 14–15k rows/s. |
+| **A two-phase seal kept for an exact stamp** (commit the next segment, then capture the fence). | It keeps a crash window between the phases that wedges the ring until an age-gated recovery, to save one batch of tombstone lifetime; the one-transaction seal's stamp is exact with `+ 1`. |
+| **Block ranges as a batch's row location** (each fence records every slot's block count). | Postgres places a row written after a fence below the fence's block count (a backend's cached target block, spare pages from bulk extension); in my model and in Trellis such reads lost rows, and under an open write transaction a range reads the whole tail of the slot. |
 | **Thread source transaction ids through the ring.** | Adopted, in the exact form `row_txid` gives for free under trigger capture. |
 
 ## Consequences and costs
@@ -994,6 +1051,10 @@ Each alternative below is recorded with the number that rejected it.
   paid by the writer at commit, so it is visible and cannot fall behind:
   there is no capture lag, only drain lag. The write-heavy user gets a
   documented bulk-load pattern.
+- **The ring's index is on the write path.** Each captured row inserts into
+  one btree, on `row_txid`, the ring's only per-row index. On disk, capture
+  runs at 0.997x–1.010x of its throughput with a btree on `origin_lsn` in its
+  place, with identical WAL per row. Await reads a batch's rows through it.
 - **Trellis runs inside every writer's transaction.** Every future change to
   the ring's shape, the seal, or maintenance inherits I6: a lock the
   application can queue behind is a bug, and a condition that fails the
