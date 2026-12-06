@@ -1301,10 +1301,12 @@ pub async fn work_probe(pool: &Pool) -> Result<WorkProbe, ChunkQueueError> {
 }
 
 /// Whether a drain worker may claim a build chunk now: the
-/// sealed, undrained rows are under twice `drain_batch_cap`, and the ring
-/// has a free slot for the next seal (the seal's own refusal predicate,
-/// `append::ring_slot_is_free`). A chunk claimed past either would compete
-/// with the drains the backlog is waiting on, or hold off the seal.
+/// sealed, undrained rows are under twice `drain_batch_cap`, and the next
+/// seal has a slot: the ring's next slot is free, or holds a segment the
+/// seal's own retirement pass would retire before it takes the slot
+/// (`super::seal::seal_if_active_nonempty`). A chunk claimed past either
+/// would compete with the drains the backlog is waiting on, or hold off the
+/// seal.
 pub async fn chunk_allowed(
     client: &impl GenericClient,
     drain_batch_cap: usize,
@@ -1312,13 +1314,20 @@ pub async fn chunk_allowed(
     let bound = i64::try_from(drain_batch_cap.max(1))
         .unwrap_or(i64::MAX / 2)
         .saturating_mul(2);
+    // A retirable segment counts as free without being retired here: on a
+    // quiet ring nothing seals, so nothing would retire it until the next
+    // housekeeping pass, and a build would wait that long for nothing.
     Ok(client
         .query_typed_one(
-            "select coalesce((select sum(row_count)::bigint from segments \
-                     where state in ('sealed', 'draining') \
-                       and drained_mask <> ((1::bigint << bucket_count) - 1)), 0) < $1 \
-                 and not exists (select 1 from segments \
-                     where ring_slot = ((select ring_slot from segment_pointer) + 1) % $2)",
+            &format!(
+                "select coalesce((select sum(row_count)::bigint from segments \
+                         where state in ('sealed', 'draining') \
+                           and drained_mask <> ((1::bigint << bucket_count) - 1)), 0) < $1 \
+                     and not exists (select 1 from segments \
+                         where ring_slot = ((select ring_slot from segment_pointer) + 1) % $2 \
+                           and seg_seq not in (select seg_seq from ({}) retirable))",
+                super::retire::RETIRE_CANDIDATES_SQL
+            ),
             &[
                 (&bound, Type::INT8),
                 (&i32::from(super::append::RING_SIZE), Type::INT4),

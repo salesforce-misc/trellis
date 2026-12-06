@@ -6571,7 +6571,7 @@ pub struct RetryPass {
 /// database's clock, a time for a test to drive the pass.
 ///
 /// The pass yields to the drain: while the ring holds more than twice
-/// `drain_batch_cap` sealed rows, or has no free slot, it releases nothing
+/// `drain_batch_cap` sealed rows, or the next seal has no slot, it releases nothing
 /// ([`build::chunk_allowed`](super::build::chunk_allowed)), so retries never
 /// compete with live changes. A release whose fence wait runs out the lock
 /// timeout ([`ApplyError::ReleaseLockTimeout`]) ends the pass too: a page

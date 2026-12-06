@@ -43,7 +43,7 @@ use crate::pool::quote_ident;
 /// 4. No live row with `seg_seq` less than the successor's is anything but
 ///    `drained` — a lagging batch anywhere behind the boundary makes every
 ///    candidate ineligible, not just its own slot.
-const RETIRE_CANDIDATES_SQL: &str = "\
+pub(super) const RETIRE_CANDIDATES_SQL: &str = "\
     select seg_seq, ring_slot from segments s \
     where s.state = 'drained' \
       and s.seal_step2 is not null \
