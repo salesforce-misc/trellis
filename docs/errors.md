@@ -1047,16 +1047,18 @@ partition-key column at some level; a key level that is an expression, or whose
 column has a type other than `smallint`, `integer`, `bigint`, `numeric`, `text`,
 `varchar`, `uuid`, `date`, `timestamp`, `timestamptz` or `boolean`, a
 non-default operator class or a nondeterministic collation; more than 1,000
-leaves, or PostgreSQL before 15; or the `FROM` of a 1-1 transform. The message
-names the column or limit. Add the partition-key column to the `GROUP BY` or
-join on it; partition by a plain listed column; merge partitions to 1,000 or
-fewer leaves, or upgrade to PostgreSQL 15 or later; for a 1-1 transform,
-aggregate over it or use a plain table. After a change, detach the sub-level,
-then `RESUME`.
+leaves, or PostgreSQL before 15; a partition whose schema or name holds a `.`;
+or the `FROM` of a 1-1 transform. The message names the column, partition or
+limit. Add the partition-key column to the `GROUP BY` or join on it; partition
+by a plain listed column; merge partitions to 1,000 or fewer leaves, or upgrade
+to PostgreSQL 15 or later; rename the partition or its schema; for a 1-1
+transform, aggregate over it or use a plain table. After a change, detach the
+sub-level, then `RESUME`.
 
-After define: [Shape](transforms.md#shape) for a sub-level added later or a
-table attached into the tree; the source dropped and created again partitioned
-is [Disruption](transforms.md#disruption), and `RESUME` then refuses.
+After define: [Shape](transforms.md#shape) for a sub-level added later, a table
+attached into the tree, or a partition created with a `.` in its name; the
+source dropped and created again partitioned is
+[Disruption](transforms.md#disruption), and `RESUME` then refuses.
 
 ### T0146 RowSecurityApplies
 

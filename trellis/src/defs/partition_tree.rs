@@ -19,7 +19,8 @@
 //!   holds one [`PartitionLevel`] per partitioned node (the root, each
 //!   middle), with one [`KeyColumn`] per partition-key position.
 //! - [`PartitionTree::refusal`] returns the first [`PartitionRefusal`], in a
-//!   fixed order: server version, leaf count, then each level top-down (an
+//!   fixed order: server version, leaf count, a node whose schema or name
+//!   holds a `.`, then each level top-down (an
 //!   expression key, an unsupported type, a non-default operator class, a
 //!   nondeterministic collation), then each level top-down again for a
 //!   column missing from the key.
@@ -253,6 +254,14 @@ impl PartitionTree {
                 leaves,
             });
         }
+        // Capture names each node by its unquoted `schema.table` and splits
+        // it at the dot, so a node with a dot in either part gets no capture.
+        if let Some(node) = self.nodes.iter().find(|n| n.name.matches('.').count() != 1) {
+            return Some(PartitionRefusal::DottedNodeName {
+                table: self.root().to_string(),
+                node: node.name.clone(),
+            });
+        }
         for level in &self.levels {
             let table = self.nodes[level.node].name.clone();
             for (position, key) in level.key.iter().enumerate() {
@@ -304,6 +313,11 @@ pub enum PartitionRefusal {
         table: String,
         leaves: usize,
     },
+    /// A node whose schema or name holds a `.`.
+    DottedNodeName {
+        table: String,
+        node: String,
+    },
     ExpressionKey {
         table: String,
         position: usize,
@@ -350,6 +364,12 @@ impl fmt::Display for PartitionRefusal {
                 f,
                 "partitioned table {table} has {leaves} partitions, and Trellis reads a \
                  partition tree of at most {MAX_LEAVES} leaves"
+            ),
+            PartitionRefusal::DottedNodeName { table, node } => write!(
+                f,
+                "partitioned table {table} has partition {node}, whose schema or name holds a \
+                 '.', which Trellis can't capture; rename the partition, or move it to a schema \
+                 whose name has no '.'"
             ),
             PartitionRefusal::ExpressionKey { table, position } => write!(
                 f,
@@ -599,6 +619,21 @@ mod tests {
         assert_eq!(tree.leaf_count(), 4);
         assert_eq!(tree.depth(), 1);
         assert_eq!(tree.key_columns(), vec!["order_id"]);
+    }
+
+    #[test]
+    fn a_node_whose_schema_or_name_holds_a_dot_is_refused() {
+        for dotted in ["public.t.p4", "sch.ema.t_9"] {
+            let mut tree = flat(vec![key("order_id", "bigint")], 2);
+            tree.nodes.push(node(dotted, 1, false));
+            assert_eq!(
+                tree.refusal(150_000, &group(&["order_id"])),
+                Some(PartitionRefusal::DottedNodeName {
+                    table: "public.t".to_string(),
+                    node: dotted.to_string(),
+                })
+            );
+        }
     }
 
     #[test]

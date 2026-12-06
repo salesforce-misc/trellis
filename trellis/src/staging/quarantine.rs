@@ -39,7 +39,7 @@ use super::fold::FoldedChange;
 /// The whole-key fuse's threshold: a key evicts once [`record_key_death`]
 /// returns a count at or past this many. `0` disables eviction entirely (see
 /// [`isolate_and_evict`]), so a poisoning key then wedges its batch. No
-/// option sets it (ADR-0003); issue #862 tracks making it configurable.
+/// option sets it (ADR-0003).
 pub const DEFAULT_DEATH_THRESHOLD: i32 = 5;
 
 /// The column fuse's threshold
@@ -6755,13 +6755,10 @@ pub(crate) fn held_keys_from(
 /// one; the array covers a table that is gone but that the catalog still
 /// names, with bare quarantine rows and qualified ring rows.
 ///
-/// **Residual:** [`canonical_and_raw`] derives the canonical name from the
-/// given one, so it never adds the bare suffix to a qualified spelling. A
-/// bare quarantine row for a table whose bare suffix is ambiguous across two
-/// schemas, or unresolvable, survives a purge keyed on the qualified ring
-/// spelling. Stripping to the bare suffix would bring back the ambiguity
-/// ADR-0011 prevents: a purge of `archive.orders` would delete a bare
-/// `orders` row that may belong to `public.orders`.
+/// [`canonical_and_raw`] never adds the bare suffix to a qualified spelling:
+/// a purge of `archive.orders` would then delete a bare `orders` row that may
+/// belong to `public.orders` (ADR-0011). Only a hand-staged ring row carries
+/// a bare name, so only a test can leave a bare quarantine row behind.
 pub async fn purge_dropped_table(pool: &Pool, src_table: &str) -> Result<(), ApplyError> {
     let names = canonical_and_raw(pool, src_table).await?;
     let mut client = pool.get().await?;

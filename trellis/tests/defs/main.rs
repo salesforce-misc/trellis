@@ -13,6 +13,7 @@ mod support;
 mod alter_transform;
 mod bare_source_resolution;
 mod define_adopt_target;
+mod define_concurrent_cycle;
 mod define_partitioned_source;
 mod define_privileges;
 mod definition_floor;

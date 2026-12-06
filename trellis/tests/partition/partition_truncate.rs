@@ -276,3 +276,172 @@ async fn a_leaf_truncate_is_corrected_beside_an_unread_not_null_domain_column() 
     assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
     assert_eq!(fx.target_rows().await, 12);
 }
+
+/// A leaf whose name holds a `.`, created or attached after capture is
+/// installed, can't be captured: the pass pauses the readers naming it
+/// (T0145) instead of failing the table every pass, `RESUME` refuses until
+/// it is renamed, and after the rename the resume rebuilds the target.
+#[tokio::test]
+async fn a_leaf_whose_name_holds_a_dot_pauses_its_readers_until_it_is_renamed() {
+    let leaf_triggers = "select count(*) from pg_catalog.pg_trigger t \
+         join pg_catalog.pg_class c on c.oid = t.tgrelid \
+         where not t.tgisinternal and c.relname in ('items.p4', 'items_p4')";
+    let cases = [
+        (
+            "create",
+            "create table public.\"items.p4\" partition of public.items \
+             for values from (16) to (20); \
+             insert into public.items values (1001, 16, 7)",
+        ),
+        (
+            "attach",
+            "create table public.\"items.p4\" (id integer not null, g integer not null, \
+                 v integer not null, primary key (g, id)); \
+             insert into public.\"items.p4\" values (1001, 16, 7); \
+             alter table public.items attach partition public.\"items.p4\" \
+                 for values from (16) to (20)",
+        ),
+    ];
+    for (case, ddl) in cases {
+        let mut fx = Fx::start(FLAT).await;
+        fx.exec(ddl).await;
+        fx.pass().await;
+        assert_eq!(
+            fx.d.rows("select status from transform_definitions").await,
+            ["(paused)"],
+            "{case}"
+        );
+        let failures = fx.d.rows("select error from capture_failures").await;
+        assert!(
+            failures.len() == 1
+                && failures[0].contains("public.items.p4")
+                && failures[0].contains("rename the partition"),
+            "{case}: {failures:?}"
+        );
+        let triggers: i64 =
+            fx.d.ctl
+                .query_one(leaf_triggers, &[])
+                .await
+                .expect("triggers")
+                .get(0);
+        assert_eq!(triggers, 0, "{case}: the pass installs nothing on the leaf");
+        // The pause holds on every later pass.
+        fx.pass().await;
+        let refused = trellis::staging::quarantine::resume_transform(fx.d.pool(), "agg").await;
+        assert!(
+            refused.is_err(),
+            "{case}: resume refuses while the name holds a dot"
+        );
+        let columns = ["id", "g", "v"]
+            .map(|c| {
+                (
+                    c.to_string(),
+                    ValueType::Integer(trellis::integer::IntWidth::Int4),
+                )
+            })
+            .into_iter()
+            .collect();
+        let refused = trellis::defs::install_definition(
+            fx.d.pool(),
+            "TRANSFORM agg2 FROM public.items GROUP BY g WITHOUT SOURCE INDEX \
+             SELECT COUNT(*) AS n",
+            &columns,
+            "public",
+        )
+        .await
+        .expect_err("define refuses the tree");
+        assert!(
+            refused.to_string().starts_with("T0145")
+                && refused.to_string().contains("public.items.p4"),
+            "{case}: {refused}"
+        );
+
+        fx.exec("alter table public.\"items.p4\" rename to items_p4")
+            .await;
+        trellis::staging::quarantine::resume_transform(fx.d.pool(), "agg")
+            .await
+            .expect("resume");
+        fx.pass().await;
+        let triggers: i64 =
+            fx.d.ctl
+                .query_one(leaf_triggers, &[])
+                .await
+                .expect("triggers")
+                .get(0);
+        assert_eq!(triggers, 5, "{case}");
+        let id: i64 =
+            fx.d.ctl
+                .query_one("select id from transform_definitions", &[])
+                .await
+                .expect("id")
+                .get(0);
+        fx.d.settle().await;
+        let pool = fx.d.pool().clone();
+        trellis::staging::build::start_ready_builds(&mut fx.d.ctl, &pool, &[id])
+            .await
+            .expect("start the resumed build");
+        trellis::staging::build::settle_builds(fx.d.pool()).await;
+        fx.d.settle().await;
+        assert_eq!(
+            fx.wrong_groups().await,
+            Vec::<i32>::new(),
+            "{case}: rebuilt"
+        );
+        fx.exec("insert into public.items_p4 values (1002, 17, 9)")
+            .await;
+        fx.d.settle().await;
+        assert_eq!(
+            fx.wrong_groups().await,
+            Vec::<i32>::new(),
+            "{case}: captured"
+        );
+    }
+}
+
+/// A tree of [`SINGLE_TRANSACTION_TABLES`] or more nodes uninstalls node by
+/// node: once a leaf whose name holds a `.` pauses the readers, that
+/// uninstall skips the leaf, which carries no trigger, and finishes.
+///
+/// [`SINGLE_TRANSACTION_TABLES`]: trellis::capture::install::SINGLE_TRANSACTION_TABLES
+#[tokio::test]
+async fn a_large_tree_uninstalls_past_a_leaf_whose_name_holds_a_dot() {
+    let leaves = trellis::capture::install::SINGLE_TRANSACTION_TABLES;
+    let mut ddl = String::from(
+        "create table public.items (id integer not null, g integer not null, \
+         v integer not null, primary key (g, id)) partition by range (g); ",
+    );
+    for i in 0..leaves {
+        ddl.push_str(&format!(
+            "create table public.items_q{i} partition of public.items \
+             for values from ({i}) to ({}); ",
+            i + 1
+        ));
+    }
+    ddl.push_str("insert into public.items select i, i % 16, i from generate_series(1, 160) i;");
+    let mut fx = Fx::start(&ddl).await;
+    fx.exec(&format!(
+        "create table public.\"items.p4\" partition of public.items \
+         for values from ({leaves}) to ({})",
+        leaves + 10
+    ))
+    .await;
+    fx.pass().await;
+    assert_eq!(
+        fx.d.rows("select status from transform_definitions").await,
+        ["(paused)"]
+    );
+    // The pass that finds every reader paused uninstalls the whole tree.
+    fx.pass().await;
+    let triggers: i64 =
+        fx.d.ctl
+            .query_one(
+                "select count(*) from pg_catalog.pg_trigger t \
+                 join pg_catalog.pg_class c on c.oid = t.tgrelid \
+                 where not t.tgisinternal and c.relname like 'items%'",
+                &[],
+            )
+            .await
+            .expect("triggers")
+            .get(0);
+    assert_eq!(triggers, 0);
+}

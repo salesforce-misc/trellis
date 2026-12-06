@@ -261,11 +261,12 @@ As in Postgres, the literal is cast to `double precision` and a `real` operand
 is widened to `double precision`, so the comparison runs in `double precision`:
 with `r = 0.1::real`, `r > 0.1` is true (the widened `r` is 0.10000000149...),
 `r = 0.1` is false and `r > 0.1::real` is false. Floats are refused as every
-key role: `-0` and `0` are equal but render as `'-0'` and `'0'`, which would
-split one group into two target rows. `SUM` and `AVG` over a float are the
-exact sum of the values, rounded once to the result type, with `NaN` and the
-infinities counted. This departs from Postgres's `sum()`, which adds in scan
-order (`{1e20, 1, -1e20}` sums to 0 or 1; the exact sum is 1), adds `real`s
+key role. `-0` and `0` are equal but render as `'-0'` and `'0'`, which rules
+out a join or primary key; a float `GROUP BY` key is not admitted yet. `SUM`
+and `AVG` over a float are the exact sum of the values, rounded once to the
+result type, with `NaN` and the infinities counted. This departs from
+Postgres's `sum()`, which adds in scan order (`{1e20, 1, -1e20}` sums to 0
+or 1; the exact sum is 1), adds `real`s
 in `real`, and keeps a `-0` sum that the exact sum reads as `0`
 ([ADR-0002](decisions/0002-async-data-flow.md#float-and-interval-sums-are-exact)).
 `extra_float_digits >= 1` is pinned for the
@@ -425,8 +426,9 @@ role, `GROUP BY` and primary key included (`temporal::is_text_stable`).
 - `timestamp` and `timestamptz` are the two types where bare `to_jsonb`
   disagrees with `::text` (a `T` separator), which is why no engine read uses
   it. `defs_temporal.rs` sweeps the whole key allowlist for render agreement.
-- **`interval`** is refused as a key: `'24 hours' = '1 day'` is true but they
-  render differently, and no renderer fix helps. `SUM(interval)` is the
+- **`interval`** is refused as a join and primary key: `'24 hours' = '1 day'`
+  is true but they render differently, and no renderer fix helps. It is not
+  admitted as a `GROUP BY` key yet. `SUM(interval)` is the
   exact fieldwise sum and raises `interval out of range` only when the final
   value is, where Postgres's `sum()` raises by scan order; `AVG(interval)`
   is Postgres's own division of the exact sum, so it is Postgres's `avg()`

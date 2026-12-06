@@ -586,13 +586,13 @@ async fn a_float_against_a_bare_literal_compares_in_double_precision_like_postgr
 // 6. Key roles: deliberately refused, and why
 // ---------------------------------------------------------------------
 
-/// `-0` and `0` are one value with two text renderings — demonstrated from
-/// the server, since it is the entire reason floats are refused as keys.
+/// `-0` and `0` are one value with two text renderings, demonstrated from
+/// the server: the reason floats are refused as join and primary keys, which
+/// are matched by text.
 ///
 /// Postgres groups them together (one group, count 2), but their `::text`
-/// renderings differ, so the engine's raw-`::text` key matching would split
-/// that one group into two target rows. This is the same text-instability
-/// bar `numeric` already fails (`1.0` vs `1.00`).
+/// renderings differ. This is the same text-instability bar `numeric` fails
+/// (`1.0` vs `1.00`).
 #[tokio::test]
 async fn signed_zero_is_why_float_text_keys_are_unsafe() {
     let cluster = TestCluster::start();
@@ -678,8 +678,7 @@ async fn a_float_join_key_is_rejected_by_name() {
 /// that names the column.
 ///
 /// `real` is classified as a float, not `ValueType::Numeric`, so it does not
-/// get waved through. A `::text`-matched float group key is not correct (see
-/// the signed-zero test above), so refusing is the honest answer.
+/// get waved through: a float group key is not admitted yet.
 #[test]
 fn a_float_group_by_key_is_rejected() {
     for column in ["f4", "f8"] {
