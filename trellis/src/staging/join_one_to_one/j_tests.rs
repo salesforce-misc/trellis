@@ -146,12 +146,13 @@ fn u1_the_j_statements_are_one_insert_and_one_lock_sorted_by_position_and_key() 
     assert_eq!(
         statements.lock,
         "select 1 from \"public\".\"join1_7_j\" j where j.ctid = any(array(\
-         select g.ctid from \"public\".\"join1_7_j\" g where g.position = 1 \
-         and (g.\"p1_cust\", g.\"p1_tenant\") in \
-         (select (u.c0)::integer, (u.c1)::integer from unnest($1::text[], $2::text[]) as u(c0, c1)) \
+         select f.ctid from unnest($1::text[], $2::text[]) as u(c0, c1) cross join lateral \
+         (select g.ctid from \"public\".\"join1_7_j\" g where g.position = 1 \
+         and g.\"p1_cust\" = (u.c0)::integer and g.\"p1_tenant\" = (u.c1)::integer limit 1) f \
          union all \
-         select g.ctid from \"public\".\"join1_7_j\" g where g.position = 2 \
-         and (g.\"p2_region\") in (select (u.c0)::numeric from unnest($3::text[]) as u(c0)))) \
+         select f.ctid from unnest($3::text[]) as u(c0) cross join lateral \
+         (select g.ctid from \"public\".\"join1_7_j\" g where g.position = 2 \
+         and g.\"p2_region\" = (u.c0)::numeric limit 1) f)) \
          order by j.position, j.\"p1_cust\", j.\"p1_tenant\", j.\"p2_region\" for update of j"
     );
     // One text array per key column, position by position.
@@ -429,4 +430,182 @@ async fn the_lock_reads_each_position_through_its_partial_index() {
         assert!(plan.contains(&format!("using {index}")), "{plan}");
     }
     assert!(!plan.contains("Seq Scan"), "{plan}");
+}
+
+/// #1909: a build fills `J` before anything gathers its statistics, and its
+/// chunks lock thousands of keys each. The lock still probes the partial
+/// index once per key, and never reads every row of a position.
+#[tokio::test]
+async fn the_lock_probes_its_keys_when_j_has_no_statistics() {
+    let (_cluster, client, _) = database().await;
+    client
+        .batch_execute(&format!(
+            "insert into {J} (position, p1_cust, p1_tenant) \
+                 select 1, g, g from generate_series(1, 100000) g; \
+             insert into {J} (position, p2_region) \
+                 select 2, g from generate_series(1, 100000) g"
+        ))
+        .await
+        .expect("fill J");
+    let positions = positions();
+    let wanted: Vec<String> = (1..=5000).map(|i| (i * 7).to_string()).collect();
+    let first: BTreeSet<KeyText> = wanted.iter().map(|k| vec![k.clone(), k.clone()]).collect();
+    let second: BTreeSet<KeyText> = wanted.iter().map(|k| vec![k.clone()]).collect();
+    let statements = star_statements(&positions, &first, &second);
+    let plan: Vec<String> = client
+        .query(
+            &format!(
+                "explain (analyze, costs off, timing off) {}",
+                statements.lock
+            ),
+            &params(&statements),
+        )
+        .await
+        .expect("explain")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    for index in ["join1_7_j_p1_cust_p1_tenant_idx", "join1_7_j_p2_region_idx"] {
+        assert!(
+            plan.contains(&format!("Index Scan using {index} on join1_7_j g")),
+            "{plan}"
+        );
+    }
+    // Every row a scan of `J` returns is a key's: 10,000 found, none read
+    // past them.
+    for line in plan.lines().filter(|l| l.contains(" Scan ")) {
+        assert!(
+            !line.contains("rows=100000"),
+            "a scan read a whole position:\n{plan}"
+        );
+    }
+    assert!(plan.contains("LockRows (actual rows=10000"), "{plan}");
+}
+
+/// #1909: the lock a build chunk takes over thousands of keys, on a `J` with
+/// no statistics, holds every one of them at every position: a page wanting
+/// any one of them queues behind it, and a page on a key it doesn't hold
+/// passes.
+#[tokio::test]
+async fn a_chunk_lock_holds_every_key_it_names_at_every_position() {
+    let (_cluster, mut client, dsn) = database().await;
+    let positions = positions();
+    let none = BTreeSet::new();
+    let wanted: Vec<String> = (1..=5000).map(|i| (i * 7).to_string()).collect();
+    let first: BTreeSet<KeyText> = wanted.iter().map(|k| vec![k.clone(), k.clone()]).collect();
+    let second: BTreeSet<KeyText> = wanted.iter().map(|k| vec![k.clone()]).collect();
+    let chunk = star_statements(&positions, &first, &second);
+    client
+        .batch_execute(&format!(
+            "insert into {J} (position, p1_cust, p1_tenant) \
+                 select 1, g, g from generate_series(1, 100000) g; \
+             insert into {J} (position, p2_region) \
+                 select 2, g from generate_series(1, 100000) g"
+        ))
+        .await
+        .expect("fill J");
+    let txn = crate::fence::begin(&mut client).await.unwrap();
+    txn.execute(&chunk.insert, &params(&chunk))
+        .await
+        .expect("the chunk's insert");
+    let locked = txn
+        .query(&chunk.lock, &params(&chunk))
+        .await
+        .expect("the chunk's lock")
+        .len();
+
+    let mut other = connect(&dsn).await;
+    // The first, a middle and the last key the chunk names at each
+    // position, then one it doesn't name.
+    let cases: [(&[&str], &[&str], bool); 8] = [
+        (&["7", "7"], &[], true),
+        (&["17500", "17500"], &[], true),
+        (&["35000", "35000"], &[], true),
+        (&["8", "8"], &[], false),
+        (&[], &["7"], true),
+        (&[], &["17500"], true),
+        (&[], &["35000"], true),
+        (&[], &["8"], false),
+    ];
+    for (at_first, at_second, blocked) in cases {
+        let first = if at_first.is_empty() {
+            none.clone()
+        } else {
+            keys(&[at_first])
+        };
+        let second = if at_second.is_empty() {
+            none.clone()
+        } else {
+            keys(&[at_second])
+        };
+        let page = star_statements(&positions, &first, &second);
+        let theirs = crate::fence::begin(&mut other).await.unwrap();
+        theirs
+            .batch_execute("set local lock_timeout = '200ms'")
+            .await
+            .unwrap();
+        let result = theirs.query(&page.lock, &params(&page)).await;
+        let case = format!("{at_first:?} {at_second:?}");
+        match result {
+            Ok(rows) => {
+                assert!(!blocked, "{case} passed the chunk's lock");
+                assert_eq!(rows.len(), 1, "{case}");
+            }
+            Err(e) => {
+                assert!(blocked, "{case}: {e}");
+                assert_eq!(
+                    e.code(),
+                    Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE),
+                    "{case}: {e}"
+                );
+            }
+        }
+        theirs.rollback().await.unwrap();
+    }
+    assert_eq!(locked, 10_000);
+    txn.rollback().await.unwrap();
+}
+
+/// #1909: each key's probe matches every column of its group, so a key
+/// sharing a column with others locks its own row and no other, and keys
+/// equal by value (`1.0`, `1.00`; `-0`, `0`) lock their one row once.
+#[tokio::test]
+async fn the_lock_takes_exactly_the_rows_its_keys_name() {
+    let (_cluster, mut client, dsn) = database().await;
+    client
+        .batch_execute(&format!(
+            "insert into {J} (position, p1_cust, p1_tenant) \
+                 values (1, 7, 1), (1, 7, 2), (1, 7, 3), (1, 8, 2); \
+             insert into {J} (position, p2_region) values (2, 0), (2, 1), (2, 2)"
+        ))
+        .await
+        .expect("fill J");
+    let positions = positions();
+    let first = keys(&[&["7", "2"], &["7", "3"]]);
+    let second = keys(&[&["1.0"], &["1.00"], &["-0"]]);
+    let statements = star_statements(&positions, &first, &second);
+    let txn = crate::fence::begin(&mut client).await.unwrap();
+    let locked = txn
+        .query(&statements.lock, &params(&statements))
+        .await
+        .expect("lock")
+        .len();
+    assert_eq!(locked, 4);
+    let other = connect(&dsn).await;
+    let free: Vec<String> = other
+        .query(
+            &format!(
+                "select concat_ws(',', position, p1_cust, p1_tenant, p2_region) from {J} \
+                 order by position, p1_cust, p1_tenant, p2_region for update skip locked"
+            ),
+            &[],
+        )
+        .await
+        .expect("the rows the lock left free")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(free, ["1,7,1", "1,8,2", "2,2"]);
+    txn.rollback().await.unwrap();
 }

@@ -1808,20 +1808,26 @@ pub(crate) fn j_statements<'a>(j: &str, groups: &[PositionKeys<'a>]) -> Option<J
     );
 
     // The lock: each group's rows through its partial index, then every
-    // row in one sorted pass.
+    // row in one sorted pass. A key reaches its row by one probe of the
+    // index from the `unnest`: the `limit 1` (exact, the index is unique)
+    // keeps the lateral from being flattened into a join, which the planner
+    // costs from `J`'s statistics. A build fills `J` faster than they are
+    // gathered, and on a `J` it thinks small it hashes every row of the
+    // position for each chunk.
     let finds: Vec<String> = groups
         .iter()
         .zip(&unnests)
         .map(|(group, (unnest, casts))| {
-            let qualified: Vec<String> = group_columns(group)
+            let matches: Vec<String> = group_columns(group)
                 .iter()
-                .map(|c| format!("g.{c}"))
+                .zip(casts)
+                .map(|(c, cast)| format!("g.{c} = {cast}"))
                 .collect();
             format!(
-                "select g.ctid from {j} g where g.position = {} and ({}) in (select {} from {unnest})",
+                "select f.ctid from {unnest} cross join lateral \
+                 (select g.ctid from {j} g where g.position = {} and {} limit 1) f",
                 group.position.position.number(),
-                qualified.join(", "),
-                casts.join(", "),
+                matches.join(" and "),
             )
         })
         .collect();
