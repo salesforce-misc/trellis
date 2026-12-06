@@ -549,3 +549,38 @@ async fn a_release_queued_behind_a_resume_finds_the_key_released() {
         .get(0);
     assert_eq!(staged, 0, "the refused release staged nothing");
 }
+
+/// Every quarantine row a real capture and drain write names its table as
+/// the ring does, `schema.table`, so the purge of a dropped table, keyed on
+/// the ring's spelling, removes all of them.
+#[tokio::test]
+async fn a_dropped_tables_purge_removes_every_quarantine_row_a_drain_wrote() {
+    let mut d = start().await;
+    hold_key_1(&mut d).await;
+    let spellings = d
+        .rows(
+            "select distinct src_table from ( \
+                 select src_table from poison union all \
+                 select src_table from poison_held union all \
+                 select src_table from key_deaths union all \
+                 select src_table from seg_0 union all select src_table from seg_1 union all \
+                 select src_table from seg_2 union all select src_table from seg_3) t",
+        )
+        .await;
+    assert_eq!(spellings, vec![format!("({NUMS})")]);
+
+    d.user()
+        .await
+        .batch_execute("update public.nums set x = 22 where id = 2; drop table public.nums")
+        .await
+        .expect("stage a change, then drop the table");
+    let batch = d.seal().await;
+    d.drain(batch, "worker").await;
+    for table in ["poison", "poison_held", "key_deaths"] {
+        assert_eq!(
+            d.rows(&format!("select src_table, key from {table}")).await,
+            Vec::<String>::new(),
+            "{table}"
+        );
+    }
+}

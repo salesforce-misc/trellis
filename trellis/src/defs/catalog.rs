@@ -3632,10 +3632,11 @@ async fn create_definition_inner(
 
     // Reject the definition if its `Source` edge would close a cycle in the
     // table-level dependency graph, transitively through the edges already
-    // persisted, as this transaction sees `schema_edges`. Nothing
-    // serializes two concurrent defines (one adding a->b, another b->a):
-    // under read committed each can pass this check before either commits,
-    // so a cycle could still persist.
+    // persisted, as this transaction sees `schema_edges`. Concurrent defines
+    // can't close one between them: the node upserts above hold both
+    // tables' `schema_nodes` rows until commit, so two defines that share a
+    // table run one after the other or deadlock, and a target a committed
+    // definition reads is refused (`reject_target_name_with_readers`).
     reject_if_table_cycle(&txn, &qualified_source, &qualified_target).await?;
 
     // A transform's `FROM` is a `Source` edge from its source node to its

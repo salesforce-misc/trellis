@@ -36,5 +36,6 @@ mod staging_ring;
 mod table_catch_ups;
 mod target_mutation_seam;
 mod tracing_instrumentation;
+mod truncate_sentinel_key;
 mod wide_rows;
 mod work_wake_edges;

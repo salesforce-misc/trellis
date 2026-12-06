@@ -62,9 +62,8 @@ impl CdcOp {
 /// `defs::ddl::push_escaped_composite_key_part`), and a composite key whose
 /// first declared-order component is an empty string and whose remaining
 /// components spell `"trellis-truncate-sentinel"` (the U+001F between them
-/// is a real, correctly-unescaped field boundary). Both are accepted, as for
-/// every fixed reserved-token sentinel in this crate: narrowing them would
-/// cost a short, fixed, greppable literal.
+/// is a real, correctly-unescaped field boundary). Neither is refused; what a
+/// collision does is `docs/known-correctness-gaps.md#truncate-marker-key`.
 pub const TRUNCATE_SENTINEL_KEY: &str = "\u{1f}trellis-truncate-sentinel";
 
 /// The ring key of a capture function's `schema_changed` marker:

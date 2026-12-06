@@ -7,7 +7,7 @@
 //!
 //! Postgres's float order is not IEEE's (`NaN = NaN` is true and `NaN` sorts
 //! above `Infinity`), and `-0` and `0` are equal but render as different
-//! text. Trellis matches join, primary and `GROUP BY` keys by raw `::text`
+//! text. Trellis matches join and primary keys by raw `::text`
 //! (`join_key_types::is_text_stable_join_key_type`), so `real` and
 //! `double precision` stay off `join_key_types::TEXT_STABLE_JOIN_KEY_TYPES`
 //! (`docs/type-support.md#numeric-and-floating-point`).

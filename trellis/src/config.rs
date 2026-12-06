@@ -166,10 +166,19 @@ impl Config {
     }
 
     /// Returns `self` with its target schema overridden to `target_schema`,
-    /// validated like the instance schema.
+    /// validated like the instance schema. A name that holds a `.` is
+    /// refused too: a target's identity is the unquoted `schema.table`
+    /// string, split on its first `.`, and every define into such a schema
+    /// fails (`IntakeError::DottedIdentifierComponent`).
     pub fn with_target_schema(mut self, target_schema: impl Into<String>) -> Result<Self, Error> {
         let target_schema = target_schema.into();
         validate_schema_name(&target_schema)?;
+        if target_schema.contains('.') {
+            return Err(Error::Config(format!(
+                "target schema name {target_schema:?} holds a '.', which is not supported, \
+                 since Trellis addresses a table as '<schema>.<table>'"
+            )));
+        }
         self.target_schema = target_schema;
         Ok(self)
     }
@@ -878,6 +887,16 @@ mod tests {
     fn schema_name_with_embedded_nul_is_rejected() {
         assert!(matches!(
             validate_schema_name("trel\0lis"),
+            Err(Error::Config(_))
+        ));
+    }
+
+    #[test]
+    fn target_schema_name_with_a_dot_is_rejected() {
+        let config = Config::with_schema("host=localhost dbname=app", "trellis")
+            .expect("a plain instance schema");
+        assert!(matches!(
+            config.with_target_schema("tgt.s"),
             Err(Error::Config(_))
         ));
     }

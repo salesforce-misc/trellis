@@ -707,7 +707,7 @@ impl Expr {
 /// overflowing), their own special values (`NaN`/`±Infinity`) and their own
 /// deliberately-non-IEEE comparison order. See [`crate::float`] for the
 /// rationale, including why `NaN = NaN` is true here and why ±0's text
-/// instability keeps floats off the key roles.
+/// instability keeps floats off the join and primary key roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     Numeric,

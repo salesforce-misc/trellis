@@ -276,3 +276,80 @@ async fn a_leaf_truncate_is_corrected_beside_an_unread_not_null_domain_column() 
     assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
     assert_eq!(fx.target_rows().await, 12);
 }
+
+/// `docs/known-correctness-gaps.md#dotted-partition-name`: a leaf whose name
+/// holds a `.` gets no capture. A write through the parent is captured, one
+/// that names the leaf is not, and renaming the leaf lets the next pass
+/// capture and correct it.
+#[tokio::test]
+async fn a_leaf_whose_name_holds_a_dot_is_not_captured_until_it_is_renamed() {
+    let mut fx = Fx::start(FLAT).await;
+    let leaf_triggers = "select count(*) from pg_catalog.pg_trigger t \
+         join pg_catalog.pg_class c on c.oid = t.tgrelid \
+         where not t.tgisinternal and c.relname in ('items.p4', 'items_p4')";
+    fx.exec(
+        "create table public.\"items.p4\" partition of public.items \
+         for values from (16) to (20)",
+    )
+    .await;
+    // The pass fails the table, which the worker logs and retries; no
+    // definition pauses for it.
+    let desired = trellis::defs::tables_to_capture(fx.d.pool())
+        .await
+        .expect("tables to capture");
+    let outcome = trellis::capture::reconcile::reconcile(
+        &mut fx.d.ctl,
+        DEFAULT_SCHEMA,
+        &desired,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .expect("pass");
+    let failed: Vec<String> = outcome
+        .failed
+        .iter()
+        .map(|(table, err)| format!("{table}: {err}"))
+        .collect();
+    assert_eq!(
+        failed,
+        ["public.items: \"public.items.p4\" is not a schema.table identity"]
+    );
+    assert_eq!(
+        drain_driver::pipeline::status(&fx.d.ctl, "agg").await,
+        trellis::TransformStatus::Live
+    );
+    assert!(fx.queue().await.is_empty());
+    let triggers: i64 =
+        fx.d.ctl
+            .query_one(leaf_triggers, &[])
+            .await
+            .expect("triggers")
+            .get(0);
+    assert_eq!(triggers, 0, "the pass installs nothing on the leaf");
+
+    fx.exec("insert into public.items values (1000, 16, 5)")
+        .await;
+    fx.d.settle().await;
+    assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
+    fx.exec("insert into public.\"items.p4\" values (1001, 16, 7), (1002, 17, 9)")
+        .await;
+    fx.d.settle().await;
+    assert_eq!(fx.wrong_groups().await, [16, 17]);
+    fx.exec("truncate public.\"items.p4\"").await;
+    fx.d.settle().await;
+    assert!(fx.queue().await.is_empty(), "the truncate queues nothing");
+    assert_eq!(fx.wrong_groups().await, [16]);
+
+    fx.exec("alter table public.\"items.p4\" rename to items_p4")
+        .await;
+    fx.pass().await;
+    let triggers: i64 =
+        fx.d.ctl
+            .query_one(leaf_triggers, &[])
+            .await
+            .expect("triggers")
+            .get(0);
+    assert_eq!(triggers, 5);
+    fx.correct().await;
+    assert_eq!(fx.wrong_groups().await, Vec::<i32>::new());
+}
