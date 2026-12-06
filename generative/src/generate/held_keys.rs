@@ -9,6 +9,10 @@
 //! column to `K` where a draw says so and moves every other value off it, so
 //! the rate is the draw's, whatever the expression. Every other derived field
 //! keeps the raise-free guard ([`crate::expr_gen::Profile::END_TO_END`]).
+//!
+//! The 1-1 `JOIN` and star programs do the same with one more field
+//! ([`raising_join_definition`]) and aim the writes of the column it divides
+//! by ([`aim_ops`]).
 
 use trellis::dev::defs::ast::{Expr, Operator};
 
@@ -123,6 +127,77 @@ pub fn hold_then_delete(spec: &mut TableSpec, trigger: i64, seed: usize, at: usi
     spec.mutates.insert(at, Mutate::Delete { pk });
 }
 
+/// The name of a 1-1 `JOIN` definition's raising field ([`with_raising_field`]).
+pub const RAISED_FIELD: &str = "raised";
+
+/// The column a 1-1 `JOIN` or star's raising field divides by at `position`:
+/// `ja.x` at the root, the joined table's `y` past it
+/// ([`super::join_one_to_one::star_tables`]).
+pub fn join_divisor(position: u8) -> (&'static str, &'static str) {
+    let table = super::join_one_to_one::table_at(position);
+    (table, if position == 0 { "x" } else { "y" })
+}
+
+/// `spec`'s definition text targeting `name`, with one more field,
+/// [`RAISED_FIELD`]: `1.5 / (ja.x - K)` at position `0`, and
+/// `(ja.x + 0.5) / (<table>.y - K)` past it, so a joined row whose `y` is
+/// `trigger` raises `division by zero` for every `ja` row on its key with
+/// an `x` (an unmatched `LEFT` position reads `NULL` and computes).
+pub fn raising_join_definition(
+    name: &str,
+    spec: &super::join_one_to_one::OneToOneSpec,
+    position: u8,
+    trigger: i64,
+) -> trellis::dev::defs::ast::TransformDef {
+    let (table, column) = join_divisor(position);
+    let dividend = if position == 0 { "1.5" } else { "(ja.x + 0.5)" };
+    let text = format!(
+        "{}, {dividend} / ({table}.{column} - {trigger}) AS {RAISED_FIELD}",
+        super::join_one_to_one::one_to_one_definition_text(name, spec)
+    );
+    trellis::dev::defs::parse(&text).unwrap_or_else(|e| panic!("{text}: {e:?}"))
+}
+
+/// Aims the program's writes of `table`'s `column` at `trigger`, as
+/// [`aim_rows`] does a plain table's: the `i`th write of a value there (an
+/// insert's or an update's, in op order; a `NULL` isn't one) is set to
+/// `trigger` when `hits[i]` is true, and moved off it otherwise. Returns how
+/// many writes hit.
+pub fn aim_ops(
+    ops: &mut [crate::model::Op],
+    table: &str,
+    column: &str,
+    trigger: i64,
+    hits: &[bool],
+) -> usize {
+    use crate::model::Op;
+    let mut index = 0;
+    let mut hit_count = 0;
+    for op in ops {
+        let values = match op {
+            Op::Insert { table: t, row, .. } if t == table => row,
+            Op::Update {
+                table: t, changes, ..
+            } if t == table => changes,
+            _ => continue,
+        };
+        for (name, value) in values.iter_mut() {
+            if name != column || value.is_none() {
+                continue;
+            }
+            let hit = hits.get(index).copied().unwrap_or(false);
+            index += 1;
+            if hit {
+                *value = Some(trigger.to_string());
+                hit_count += 1;
+            } else if value.as_deref() == Some(trigger.to_string().as_str()) {
+                *value = Some((trigger + 1).to_string());
+            }
+        }
+    }
+    hit_count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,6 +275,78 @@ mod tests {
         let before = all_hit.mutates.clone();
         hold_then_delete(&mut all_hit, 5, 0, 1);
         assert_eq!(all_hit.mutates, before);
+    }
+
+    #[test]
+    fn aiming_ops_reaches_inserts_and_updates_of_the_column_and_skips_nulls() {
+        use crate::model::{Op, OpOutcome};
+        let value = |v: Option<&str>| v.map(str::to_string);
+        let mut ops = vec![
+            Op::Insert {
+                table: "jb".to_string(),
+                row: vec![
+                    ("id".to_string(), value(Some("1"))),
+                    ("y".to_string(), value(Some("7"))),
+                ],
+                expect: OpOutcome::Succeeds,
+            },
+            Op::Insert {
+                table: "ja".to_string(),
+                row: vec![("x".to_string(), value(Some("3")))],
+                expect: OpOutcome::Succeeds,
+            },
+            Op::Update {
+                table: "jb".to_string(),
+                pk: "1".to_string(),
+                changes: vec![("y".to_string(), None)],
+                expect: OpOutcome::Succeeds,
+            },
+            Op::Update {
+                table: "jb".to_string(),
+                pk: "1".to_string(),
+                changes: vec![("y".to_string(), value(Some("2")))],
+                expect: OpOutcome::Succeeds,
+            },
+        ];
+        assert_eq!(aim_ops(&mut ops, "jb", "y", 7, &[false, true]), 1);
+        let Op::Insert { row, .. } = &ops[0] else {
+            unreachable!()
+        };
+        assert_eq!(
+            row[1].1.as_deref(),
+            Some("8"),
+            "a miss moves off the trigger"
+        );
+        let Op::Insert { row, .. } = &ops[1] else {
+            unreachable!()
+        };
+        assert_eq!(row[0].1.as_deref(), Some("3"), "another table is left");
+        let Op::Update { changes, .. } = &ops[2] else {
+            unreachable!()
+        };
+        assert_eq!(changes[0].1, None, "a NULL isn't a write of a value");
+        let Op::Update { changes, .. } = &ops[3] else {
+            unreachable!()
+        };
+        assert_eq!(changes[0].1.as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn a_raising_join_field_divides_by_its_positions_column() {
+        use super::super::join_one_to_one::{OnShape, OneToOneField, OneToOneSpec};
+        let spec = OneToOneSpec {
+            left: true,
+            on: OnShape::KeyPk,
+            fields: vec![OneToOneField::AX],
+            more: Vec::new(),
+        };
+        for (position, divisor) in [(0, "ja.x"), (1, "jb.y")] {
+            let def = raising_join_definition("j", &spec, position, -3);
+            let raised = def.fields.last().expect("the raising field");
+            assert_eq!(raised.name, RAISED_FIELD);
+            let text = crate::expr_gen::render_text(&raised.expr, Default::default());
+            assert!(text.contains(&format!("{divisor} - -3")), "{text}");
+        }
     }
 
     #[test]

@@ -86,7 +86,8 @@ pub enum PlantPath {
     /// A `JOIN`.
     Join,
     /// A 1-1 `JOIN` (ADR-0021): the 1-1 `JOIN` tier
-    /// (`join_one_to_one_convergence.rs`) draws these, and no other tier does.
+    /// (`join_one_to_one_convergence.rs`) draws these, and the held-key
+    /// tier's `JOIN` cases draw the held rows.
     /// `trellis`'s `join_star_families`, `join_star_joined_families` and
     /// `join_star_truncate` (and the build, quarantine and over-targets
     /// tests) pin them deterministically.

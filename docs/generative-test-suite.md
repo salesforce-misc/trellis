@@ -470,8 +470,8 @@ beside them run on every `cargo test`.
   tables Trellis doesn't track, and `CHECKPOINT`s, interleaved with the program
   never change the converged state.
 - **Held keys** (`tests/held_keys.rs`). Programs whose rows make a plain 1-1
-  field raise, and the fuse that quarantines a definition (§10, "The oracle
-  and erroring rows").
+  field or a 1-1 `JOIN` or star field raise, and the fuse that quarantines a
+  definition (§10, "The oracle and erroring rows").
 - **Isolation** (`tests/held_keys.rs`,
   `property_a_definition_failing_in_combination_stalls_no_other`). A
   held-key program plus a table `iso` read by `iso_d` and a sibling `iso_s`
@@ -1412,8 +1412,17 @@ needs no restart. Linux only (the preload is `LD_PRELOAD`); on macOS set
   (`trellis::dev::staging::await_converged_except_held`): a case settles as
   fast with a held key as without, and shrinking pays no timeout per step.
   Its fuse family gives one definition two raising fields, four rows at most
-  each, so the whole-transform fuse trips before either column fuse. Only
-  the plain 1-1 key space is modelled for a row that fails alone; every
+  each, so the whole-transform fuse trips before either column fuse.
+  Its `JOIN` family (`property_held_rows_of_a_join_follow_the_model`) does
+  the same for the 1-1 `JOIN` and star: a field divides by a drawn
+  position's column less `K`. Every hold is a row of the `FROM` table, by
+  its own change or a joined row's fan-out, and the model is the plain
+  one, except that a `TRUNCATE` of a joined table leaves held rows as they
+  were. Each definition has one raising field, so its column fuse and its
+  whole-transform fuse trip together at the fifth held row. Each op writes
+  one table, so the row a hold freezes doesn't depend on paging. A held key
+  of a joined table needs a failure outside class 22, which no tier draws.
+  Only these key spaces are modelled for a row that fails alone; every
   other tier keeps its draws raise-free. Rows that fail only in combination
   are the isolation family's, which needs no model of them: the definition
   pauses (T0247) and its target holds still.

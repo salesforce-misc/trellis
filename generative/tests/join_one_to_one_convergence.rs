@@ -506,9 +506,9 @@ const ONE_TO_ONE_NOT_GATED: &[(&str, &str)] = &[
     ),
     (
         "join1_fan_out_held_row",
-        "it needs a row held in quarantine (a field that fails on it), and the tier draws \
-         no value that makes a field fail: a held row keeps a burst from converging; \
-         `join_one_to_one_quarantine` pins it",
+        "it needs a row held in quarantine (a field that fails on it), and only the \
+         held-key tier draws erroring rows: held_keys.rs's held_key_planted_bugs_are_caught \
+         gates it",
     ),
     (
         "join1_release_no_rederive",

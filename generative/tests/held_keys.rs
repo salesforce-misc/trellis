@@ -12,14 +12,17 @@
 //! T0247, every other one keeps converging, and the ring retires.
 
 use generative::backend::{CaseDatabase, ManualBackend};
-use generative::generate::held_keys::{DivisorSlot, raising_shape};
+use generative::generate::held_keys::{DivisorSlot, raising_join_definition, raising_shape};
 use generative::generate::isolation::{
     FailKind, IsoWrite, IsolationCase, IsolationParams, isolation_program, with_isolation,
+};
+use generative::generate::join_one_to_one::{
+    OnShape, OneToOneField, OneToOneSpec, StarPosition, held_key_join_program, star_tables,
 };
 use generative::generate::{
     Mutate, TableSpec, build_program_multi_with_derived, held_key_fuse_program, held_key_program,
 };
-use generative::model::Program;
+use generative::model::{Op, OpOutcome, Program};
 use generative::plant_sweep::{self, SweepTier};
 use generative::run::{
     HeldKeySummary, RunError, TRANSFORM_FUSE, run_convergence_with_held_keys,
@@ -29,7 +32,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, TestCaseError};
 use testkit::TestCluster;
 use trellis::Config;
-use trellis::dev::defs::ast::{Expr, FieldDef};
+use trellis::dev::defs::ast::{Expr, FieldDef, TransformDef};
 use trellis::dev::pool::Pool;
 
 struct Harness {
@@ -176,6 +179,14 @@ proptest! {
         run_one(&program)?;
     }
 
+    /// The 1-1 `JOIN` and star key space: every hold is a row of `ja`, by its
+    /// own change or a joined row's fan-out, and follows the same model.
+    #[test]
+    #[ignore = "deep-lane property: run with `cargo test -p generative -- --ignored`"]
+    fn property_held_rows_of_a_join_follow_the_model(program in held_key_join_program()) {
+        run_one(&program)?;
+    }
+
     /// Every case trips the whole-transform fuse: the generator draws
     /// [`TRANSFORM_FUSE`] raising seeds or more.
     #[test]
@@ -197,12 +208,14 @@ proptest! {
 }
 
 /// The held-key tier's sweep: it gates the plants that need a held key
-/// ([`generative::plant_sweep::PlantPath::OneToOne`]'s `held_key_*`) and
-/// the isolation plant ([`generative::plant_sweep::PlantPath::Isolation`]),
-/// and leaves out every other plant, which the tiers whose programs take
-/// its path gate. Its cases are [`held_key_program`]'s and
-/// [`held_key_fuse_program`]'s, alternately, then half as many
-/// [`isolation_program`] cases.
+/// ([`generative::plant_sweep::PlantPath::OneToOne`]'s `held_key_*` and
+/// [`generative::plant_sweep::PlantPath::OneToOneJoin`]'s
+/// `join1_fan_out_held_row`) and the isolation plant
+/// ([`generative::plant_sweep::PlantPath::Isolation`]), and leaves out every
+/// other plant, which the tiers whose programs take its path gate. Its
+/// cases are [`held_key_program`]'s and [`held_key_fuse_program`]'s,
+/// alternately, then half as many [`held_key_join_program`] cases and as
+/// many [`isolation_program`] cases.
 fn held_key_sweep_tier() -> SweepTier {
     use trellis::dev::plant::Plant;
     SweepTier {
@@ -234,6 +247,7 @@ const HELD_KEY_KNOWN_MISSES: &[&str] = &[];
 const HELD_KEY_PLANTS: &[&str] = &[
     "held_key_unlisted",
     "held_key_delete_applies",
+    "join1_fan_out_held_row",
     "isolation_pauses_every_reader",
 ];
 
@@ -251,6 +265,7 @@ fn held_key_planted_bugs_are_caught() {
     let plain = held_key_program().boxed();
     let fuse = held_key_fuse_program().boxed();
     let isolation = isolation_program().boxed();
+    let join = held_key_join_program().boxed();
     plant_sweep::sweep(
         "held_key_planted_bugs_are_caught",
         &held_key_sweep_tier(),
@@ -258,10 +273,12 @@ fn held_key_planted_bugs_are_caught() {
             let plain = plant_sweep::seeded_cases(&plain, seed, cases.div_ceil(2));
             let fuse = plant_sweep::seeded_cases(&fuse, seed, cases / 2);
             let isolation = plant_sweep::seeded_cases(&isolation, seed, cases.div_ceil(2));
+            let join = plant_sweep::seeded_cases(&join, seed, cases.div_ceil(2));
             let mut fuse = fuse.into_iter();
             plain
                 .into_iter()
                 .flat_map(|case| std::iter::once(case).chain(fuse.next()))
+                .chain(join)
                 .map(HeldCase::Program)
                 .chain(isolation.into_iter().map(HeldCase::Isolation))
                 .collect()
@@ -282,8 +299,8 @@ fn held_key_planted_bugs_are_caught() {
     );
 }
 
-/// The tier runs exactly the held-key plants, each on the 1-1 path, and
-/// the isolation plants.
+/// The tier runs exactly the held-key plants, each on the 1-1 or 1-1
+/// `JOIN` path, and the isolation plants.
 #[test]
 fn the_held_key_tier_runs_every_held_key_plant() {
     use generative::plant_sweep::{PlantPath, plant_path};
@@ -296,6 +313,8 @@ fn the_held_key_tier_runs_every_held_key_plant() {
             path,
             if name.starts_with("isolation_") {
                 PlantPath::Isolation
+            } else if name.starts_with("join1_") {
+                PlantPath::OneToOneJoin
             } else {
                 PlantPath::OneToOne
             },
@@ -485,4 +504,197 @@ async fn a_unique_target_refusing_two_rows_pauses_only_its_definition() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_target_trigger_refusing_two_rows_pauses_only_its_definition() {
     pin_isolation(FailKind::TriggerTarget, true).await;
+}
+
+/// A 1-1 `JOIN` or star program over [`one_to_one_tables`]' shape with
+/// `tables` tables, `defs` installed up front, then `ops`.
+fn join_program(tables: usize, defs: Vec<TransformDef>, ops: Vec<Op>) -> Program {
+    Program {
+        tables: star_tables(tables),
+        def_install_after_op: vec![0; defs.len()],
+        defs,
+        ops,
+        restart_after_ops: Vec::new(),
+        scale_out_after_ops: Vec::new(),
+    }
+}
+
+fn insert(table: &str, columns: &[(&str, Option<i64>)]) -> Op {
+    Op::Insert {
+        table: table.to_string(),
+        row: columns
+            .iter()
+            .map(|(c, v)| (c.to_string(), v.map(|v| v.to_string())))
+            .collect(),
+        expect: OpOutcome::Succeeds,
+    }
+}
+
+fn update(table: &str, id: i64, columns: &[(&str, Option<i64>)]) -> Op {
+    Op::Update {
+        table: table.to_string(),
+        pk: id.to_string(),
+        changes: columns
+            .iter()
+            .map(|(c, v)| (c.to_string(), v.map(|v| v.to_string())))
+            .collect(),
+        expect: OpOutcome::Succeeds,
+    }
+}
+
+fn delete(table: &str, id: i64) -> Op {
+    Op::Delete {
+        table: table.to_string(),
+        pk: id.to_string(),
+        expect: OpOutcome::Succeeds,
+    }
+}
+
+fn truncate(table: &str) -> Op {
+    Op::Truncate {
+        table: table.to_string(),
+        expect: OpOutcome::Succeeds,
+    }
+}
+
+fn two_table_spec(left: bool) -> OneToOneSpec {
+    OneToOneSpec {
+        left,
+        on: OnShape::KeyPk,
+        fields: vec![OneToOneField::BY, OneToOneField::AX],
+        more: Vec::new(),
+    }
+}
+
+/// Every way a row of `ja` is held on a 1-1 `JOIN`: `j0` (`LEFT`, raising on
+/// `jb.y = 7`) holds both `ja` rows of a `jb` row whose update raises, each
+/// with the row it had; `j1` (`INNER`, raising on `ja.x = 7`) holds no row
+/// for an unmatched `ja` row that would raise, then holds it with no target
+/// row once a `jb` insert matches it. A held row's own update and its `jb`
+/// row's delete leave it as it was, a truncate of `jb` rebuilds around it,
+/// and a truncate of `ja` clears it while its key stays held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_row_of_a_one_to_one_join_follows_the_held_key_model() {
+    let cluster = TestCluster::start();
+    let program = join_program(
+        2,
+        vec![
+            raising_join_definition("j0", &two_table_spec(true), 1, 7),
+            raising_join_definition("j1", &two_table_spec(false), 0, 7),
+        ],
+        vec![
+            insert("jb", &[("id", Some(1)), ("y", Some(3))]),
+            insert("ja", &[("id", Some(1)), ("k", Some(1)), ("x", Some(2))]),
+            insert("ja", &[("id", Some(2)), ("k", Some(1)), ("x", Some(4))]),
+            insert("ja", &[("id", Some(3)), ("k", Some(2)), ("x", Some(5))]),
+            update("jb", 1, &[("y", Some(7))]),
+            update("ja", 3, &[("x", Some(7))]),
+            insert("jb", &[("id", Some(2)), ("y", Some(1))]),
+            update("ja", 1, &[("x", Some(9))]),
+            delete("jb", 1),
+            insert("ja", &[("id", Some(4)), ("k", Some(1)), ("x", Some(1))]),
+            truncate("jb"),
+            insert("jb", &[("id", Some(1)), ("y", Some(2))]),
+            truncate("ja"),
+            insert("ja", &[("id", Some(1)), ("k", Some(1)), ("x", Some(1))]),
+            insert("ja", &[("id", Some(5)), ("k", Some(1)), ("x", Some(1))]),
+        ],
+    );
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.held, 3, "j0 holds 1 and 2, j1 holds 3");
+    assert_eq!(summary.quarantined, 0);
+}
+
+/// One `jb` update whose fan-out raises on six `ja` rows holds all six in
+/// its page: the field's column fuse and the whole-transform fuse trip
+/// together, and the target keeps what the page left through later writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fan_out_raising_on_six_rows_quarantines_the_join() {
+    let cluster = TestCluster::start();
+    let mut ops = vec![insert("jb", &[("id", Some(1)), ("y", Some(3))])];
+    for id in 1..=7 {
+        ops.push(insert(
+            "ja",
+            &[
+                ("id", Some(id)),
+                ("k", Some(1)),
+                ("x", (id != 7).then_some(id)),
+            ],
+        ));
+    }
+    ops.push(update("jb", 1, &[("y", Some(7))]));
+    ops.push(insert(
+        "ja",
+        &[("id", Some(8)), ("k", Some(2)), ("x", Some(1))],
+    ));
+    ops.push(truncate("jb"));
+    let program = join_program(
+        2,
+        vec![raising_join_definition("j0", &two_table_spec(true), 1, 7)],
+        ops,
+    );
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(summary.held, 6, "row 7's NULL x computes");
+    assert_eq!(summary.quarantined, 1);
+}
+
+/// On a star, a change at the middle position's table holds the `ja` rows on
+/// its key, and a change at another position leaves them as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_row_of_a_star_follows_the_held_key_model() {
+    let cluster = TestCluster::start();
+    let position = |left| StarPosition {
+        left,
+        on: OnShape::KeyPk,
+        own_key: true,
+        fields: vec![OneToOneField::BY],
+    };
+    let spec = OneToOneSpec {
+        left: true,
+        on: OnShape::KeyPk,
+        fields: vec![OneToOneField::BY, OneToOneField::AX],
+        more: vec![position(false), position(true)],
+    };
+    let a = |id, k, k2, k3| {
+        insert(
+            "ja",
+            &[
+                ("id", Some(id)),
+                ("k", Some(k)),
+                ("k2", Some(k2)),
+                ("k3", Some(k3)),
+                ("x", Some(id)),
+            ],
+        )
+    };
+    let program = join_program(
+        4,
+        vec![raising_join_definition("j0", &spec, 2, 7)],
+        vec![
+            insert("jb", &[("id", Some(1)), ("y", Some(1))]),
+            insert("jc", &[("id", Some(1)), ("y", Some(1))]),
+            insert("jd", &[("id", Some(1)), ("y", Some(1))]),
+            a(1, 1, 1, 1),
+            a(2, 1, 1, 2),
+            a(3, 2, 2, 1),
+            update("jc", 1, &[("y", Some(7))]),
+            update("jb", 1, &[("y", Some(5))]),
+            update("jd", 1, &[("y", Some(5))]),
+            update("ja", 3, &[("k2", Some(1))]),
+            update("jc", 1, &[("y", Some(2))]),
+            truncate("jd"),
+        ],
+    );
+    let summary = run(&cluster, &program)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        summary.held, 3,
+        "rows 1 and 2 by the fan-out, 3 by its move"
+    );
+    assert_eq!(summary.quarantined, 0);
 }

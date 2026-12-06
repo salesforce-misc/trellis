@@ -4,7 +4,9 @@
 //! (`docs/generative-test-suite.md` §10, "The oracle and erroring rows").
 //!
 //! A row a plain 1-1 definition's field raises for is a held key
-//! ([ADR-0003](../../../docs/decisions/0003-quarantine-storage-and-api.md)):
+//! ([ADR-0003](../../../docs/decisions/0003-quarantine-storage-and-api.md)),
+//! and so is a row of a 1-1 `JOIN`'s `FROM` table, whichever side's change
+//! made its field raise:
 //! the definition leaves it out of its apply, its target row stays as it was
 //! when the key was held (absent if it had none), and every later change to
 //! the key is parked, so the key stays held however its source row changes.
@@ -42,8 +44,8 @@ pub const TRANSFORM_FUSE: usize = 5;
 /// ([`ManualBackend::ring_unretired`]): a stuck page never does.
 const RING_RETIRE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One plain 1-1 definition's held keys and expected target, as the engine's
-/// contract has them after each settled check.
+/// One plain 1-1 or 1-1 `JOIN` definition's held keys and expected target,
+/// as the engine's contract has them after each settled check.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DefModel {
     /// The keys it holds.
@@ -92,8 +94,9 @@ impl DefModel {
         expected
     }
 
-    /// What the definition should report about its held keys.
-    pub fn expectation(&self) -> HeldExpectation {
+    /// What the definition should report about its held keys, every one a
+    /// key of `table`, its `FROM` table.
+    pub fn expectation(&self, table: &str) -> HeldExpectation {
         HeldExpectation {
             status: if self.quarantined {
                 "quarantined"
@@ -101,6 +104,7 @@ impl DefModel {
                 "live"
             },
             keys: self.held.clone(),
+            table: table.to_string(),
         }
     }
 
@@ -118,21 +122,33 @@ impl DefModel {
 pub struct HeldExpectation {
     pub status: &'static str,
     pub keys: BTreeSet<String>,
+    /// The table every held key belongs to: the definition's `FROM` table.
+    /// A 1-1 `JOIN` charges a field's failure to the `FROM` row whichever
+    /// side's change caused it, so a joined table's key is never held here.
+    pub table: String,
 }
 
 impl HeldExpectation {
-    /// Whether `reported` says exactly this: the status, `held_keys.count`
-    /// and the keys `sample_quarantined` lists.
+    /// Whether `reported` says exactly this: the status, `held_keys.count`,
+    /// the keys `sample_quarantined` lists, and their table.
     pub fn matches(&self, reported: &HeldKeyReport) -> bool {
         reported.status == self.status
             && reported.count == self.keys.len() as u64
             && reported.keys == self.keys
+            && reported
+                .tables
+                .iter()
+                .all(|table| table.rsplit('.').next() == Some(self.table.as_str()))
     }
 }
 
 impl fmt::Display for HeldExpectation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}, held keys {:?}", self.status, self.keys)
+        write!(
+            f,
+            "{}, held keys {:?} of {}",
+            self.status, self.keys, self.table
+        )
     }
 }
 
@@ -252,17 +268,31 @@ async fn run(
             let target = snapshot.get(&def.target).ok_or_else(|| {
                 RunError::Snapshot(format!("target {:?} missing from snapshot", def.target))
             })?;
-            let report = if matches!(def.key_space, KeySpace::OneToOne) && !excused(&def.target) {
-                let (rows, raised) = oracle::sql_oracle_per_row(pool, def, &source.pk_col)
-                    .await
-                    .map_err(|e| RunError::Oracle(format!("{e:?}")))?;
+            let modelled = matches!(
+                def.key_space,
+                KeySpace::OneToOne | KeySpace::JoinOneToOne(_)
+            ) && def.source_key.is_none();
+            let report = if modelled && !excused(&def.target) {
+                let join = matches!(def.key_space, KeySpace::JoinOneToOne(_));
+                let (rows, raised) = if join {
+                    oracle::join_one_to_one_sql_oracle_per_row(pool, def, &source.pk_col).await
+                } else {
+                    oracle::sql_oracle_per_row(pool, def, &source.pk_col).await
+                }
+                .map_err(|e| RunError::Oracle(format!("{e:?}")))?;
+                // Only a truncate of the `FROM` table clears held rows: one of
+                // a joined table rebuilds around them.
                 let truncated = matches!(op, Op::Truncate { table, .. } if *table == def.source);
                 let expected = models
                     .entry(def.target.clone())
                     .or_default()
                     .step(rows, raised, truncated);
                 let target = oracle::target_fields(target, &source.pk_col);
-                oracle::compare(program, def, &source_columns, &target, &expected)
+                if join {
+                    oracle::compare_join_one_to_one(program, def, &target, &expected)
+                } else {
+                    oracle::compare(program, def, &source_columns, &target, &expected)
+                }
             } else {
                 oracle::check_over(
                     pool,
@@ -320,10 +350,11 @@ async fn run(
             }
             let expected = models
                 .get(&def.target)
-                .map(DefModel::expectation)
+                .map(|model| model.expectation(&def.source))
                 .unwrap_or(HeldExpectation {
                     status: "live",
                     keys: BTreeSet::new(),
+                    table: def.source.clone(),
                 });
             let reported = backend
                 .held_key_report(&def.target)
@@ -335,8 +366,8 @@ async fn run(
                     target: def.target.clone(),
                     expected: expected.to_string(),
                     reported: format!(
-                        "{}, held_keys.count {}, sample_quarantined {:?}",
-                        reported.status, reported.count, reported.keys
+                        "{}, held_keys.count {}, sample_quarantined {:?} of {:?}",
+                        reported.status, reported.count, reported.keys, reported.tables
                     ),
                     program: format!("{program:#?}"),
                 });
@@ -431,8 +462,8 @@ mod tests {
             model.step(rows(&[("1", "a")]), keys(&["2"]), false),
             rows(&[("1", "a")])
         );
-        assert_eq!(model.expectation().keys, keys(&["2"]));
-        assert_eq!(model.expectation().status, "live");
+        assert_eq!(model.expectation("t0").keys, keys(&["2"]));
+        assert_eq!(model.expectation("t0").status, "live");
     }
 
     #[test]
@@ -452,12 +483,12 @@ mod tests {
             model.step(rows(&[("1", "a")]), keys(&[]), false),
             rows(&[("1", "a"), ("2", "b")])
         );
-        assert_eq!(model.expectation().keys, keys(&["2"]));
+        assert_eq!(model.expectation("t0").keys, keys(&["2"]));
         // A truncate clears the held key's row; the key stays held, and a
         // row written for it since stays out.
         assert_eq!(model.step(rows(&[]), keys(&[]), true), rows(&[]));
         assert_eq!(model.step(rows(&[("2", "d")]), keys(&[]), false), rows(&[]));
-        assert_eq!(model.expectation().keys, keys(&["2"]));
+        assert_eq!(model.expectation("t0").keys, keys(&["2"]));
     }
 
     #[test]
@@ -467,7 +498,7 @@ mod tests {
         assert!(!model.is_quarantined());
         let at_trip = model.step(rows(&[("9", "z")]), keys(&["1", "2", "3", "4", "5"]), false);
         assert!(model.is_quarantined());
-        assert_eq!(model.expectation().status, "quarantined");
+        assert_eq!(model.expectation("t0").status, "quarantined");
         assert_eq!(at_trip, rows(&[("9", "z")]));
         // Nothing applies once quarantined, and no further key is held.
         assert_eq!(
@@ -475,5 +506,23 @@ mod tests {
             at_trip
         );
         assert_eq!(model.held().len(), TRANSFORM_FUSE);
+    }
+
+    #[test]
+    fn a_held_key_of_another_table_fails_the_expectation() {
+        let expected = HeldExpectation {
+            status: "live",
+            keys: keys(&["1"]),
+            table: "ja".to_string(),
+        };
+        let report = |tables: &[&str]| HeldKeyReport {
+            status: "live".to_string(),
+            count: 1,
+            keys: keys(&["1"]),
+            tables: tables.iter().map(|t| t.to_string()).collect(),
+        };
+        assert!(expected.matches(&report(&["public.ja"])));
+        assert!(!expected.matches(&report(&["public.jb"])));
+        assert!(!expected.matches(&report(&["public.ja", "public.jb"])));
     }
 }

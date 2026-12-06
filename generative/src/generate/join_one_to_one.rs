@@ -67,9 +67,9 @@
 //!
 //! Not drawn here: sides that are another transform's target (the
 //! chained-reader tier, [`super::join_chained`], draws them over these
-//! programs), partitioned sides, `DDL` between a build's steps, and a value
-//! that makes a field fail (a held row: `join_one_to_one_quarantine` pins
-//! it).
+//! programs), partitioned sides, and `DDL` between a build's steps. A value that
+//! makes a field fail (a held row) is the held-key tier's
+//! ([`held_key_join_program`]).
 
 use trellis::dev::defs::IntWidth;
 use trellis::dev::defs::ast::{TransformDef, ValueType};
@@ -1512,7 +1512,7 @@ pub fn star_case(
 
 #[cfg(feature = "proptest")]
 pub use strategy::{
-    joined_key_case_strategy, one_to_one_case_strategy, star_case_strategy,
+    held_key_join_program, joined_key_case_strategy, one_to_one_case_strategy, star_case_strategy,
     unkeyed_one_to_one_case_strategy, unwidened_one_to_one_cases,
 };
 
@@ -1881,6 +1881,109 @@ pub(crate) mod strategy {
                     key_scope,
                     pick: hot_pick.unwrap_or(draw.pick),
                     ..draw
+                },
+            )
+    }
+
+    /// How many ops a [`held_key_join_program`] draws: each is checked
+    /// against the held-key model once it settles.
+    const HELD_JOIN_OPS: std::ops::RangeInclusive<usize> = 24..=60;
+
+    /// The share of `ja`'s `x` writes [`held_key_join_program`] aims at its
+    /// trigger.
+    const HELD_JOIN_ROOT_HIT_RATE: f64 = 0.35;
+
+    /// The share of a joined table's `y` writes [`held_key_join_program`]
+    /// aims at its trigger: lower than the root's, since one fans out over
+    /// every `ja` row on its key.
+    const HELD_JOIN_JOINED_HIT_RATE: f64 = 0.2;
+
+    /// The held-key tier's 1-1 `JOIN` and star programs
+    /// ([`crate::run::run_convergence_with_held_keys`]): half two-table
+    /// (under [`KeyShape::Spread`], [`KeyShape::HotKey`] or
+    /// [`KeyShape::FanOut`]), half a star of three to [`MAX_TABLES`] tables
+    /// ([`KeyShape::Star`]), with one or two definitions installed over the
+    /// empty tables and [`HELD_JOIN_OPS`] single-statement writes, one in
+    /// three programs with a `TRUNCATE` of a drawn table among them.
+    ///
+    /// The first definition, and the second half the time, gets a raising
+    /// field ([`super::held_keys::raising_join_definition`]) dividing by a
+    /// drawn position's column less that position's trigger, and the
+    /// writes of that column are aimed at it ([`super::held_keys::aim_ops`]).
+    /// Every hold is therefore a row of `ja`, by its own change or by a
+    /// joined row's fan-out. With one raising field a definition's column
+    /// fuse counts the rows its whole-transform fuse does, so both trip at
+    /// the fifth held row and the model's quarantine covers them.
+    pub fn held_key_join_program() -> impl Strategy<Value = Program> {
+        prop_oneof![1 => Just(2usize), 1 => 3usize..=MAX_TABLES]
+            .prop_flat_map(|tables| {
+                let shape = if tables == 2 {
+                    prop_oneof![
+                        Just(KeyShape::Spread),
+                        Just(KeyShape::HotKey),
+                        Just(KeyShape::FanOut)
+                    ]
+                    .boxed()
+                } else {
+                    Just(KeyShape::Star).boxed()
+                };
+                let hits: Vec<_> = (0..tables)
+                    .map(|p| {
+                        proptest::collection::vec(
+                            proptest::bool::weighted(if p == 0 {
+                                HELD_JOIN_ROOT_HIT_RATE
+                            } else {
+                                HELD_JOIN_JOINED_HIT_RATE
+                            }),
+                            *HELD_JOIN_OPS.end(),
+                        )
+                    })
+                    .collect();
+                (
+                    Just(tables),
+                    shape,
+                    proptest::collection::vec(star_spec(tables), 1..=2),
+                    proptest::collection::vec(star_draw(tables), HELD_JOIN_OPS),
+                    proptest::collection::vec((0..tables as u8, any::<bool>()), 2),
+                    proptest::collection::vec(-20i64..60, tables),
+                    hits,
+                    proptest::option::weighted(1.0 / 3.0, (any::<usize>(), 0..tables as u8)),
+                )
+            })
+            .prop_map(
+                |(tables, shape, specs, mut draws, raising, triggers, hits, truncate)| {
+                    if let Some((at, position)) = truncate {
+                        let at = at % draws.len();
+                        draws[at].kind = JoinOpKind::Truncate;
+                        draws[at].position = position;
+                    }
+                    let mut program = build_star_program(&specs, tables, shape, &draws, &[]);
+                    let mut aimed = Vec::new();
+                    for (i, spec) in specs.iter().enumerate() {
+                        let (position, raises) = raising[i];
+                        if i > 0 && !raises {
+                            continue;
+                        }
+                        let trigger = triggers[usize::from(position)];
+                        program.defs[i] = super::super::held_keys::raising_join_definition(
+                            &format!("j{i}"),
+                            spec,
+                            position,
+                            trigger,
+                        );
+                        if !aimed.contains(&position) {
+                            aimed.push(position);
+                            let (table, column) = super::super::held_keys::join_divisor(position);
+                            super::super::held_keys::aim_ops(
+                                &mut program.ops,
+                                table,
+                                column,
+                                trigger,
+                                &hits[usize::from(position)],
+                            );
+                        }
+                    }
+                    program
                 },
             )
     }

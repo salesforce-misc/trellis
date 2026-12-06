@@ -408,7 +408,8 @@ pub enum Plant {
     /// rows the definition holds in quarantine, so a `b` change rewrites a
     /// row the release has yet to re-derive.
     ///
-    /// Pinned by `join_one_to_one_quarantine`'s
+    /// Gated by the held-key tier (`held_key_planted_bugs_are_caught`) and
+    /// pinned by `join_one_to_one_quarantine`'s
     /// `a_fan_out_leaves_a_held_row_as_it_was`.
     Join1FanOutHeldRow,
     /// ADR-0021: a release of a held row of a 1-1 `JOIN`'s `a` leaves its

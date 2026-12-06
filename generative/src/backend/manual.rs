@@ -496,6 +496,8 @@ pub struct HeldKeyReport {
     pub count: u64,
     /// Every key `sample_quarantined` lists, as the text it reports.
     pub keys: std::collections::BTreeSet<String>,
+    /// The source table of every key it lists, as it names them.
+    pub tables: std::collections::BTreeSet<String>,
 }
 
 /// The manual backend. Owns a raw connection (DDL, DML, watermark reads,
@@ -900,17 +902,22 @@ impl ManualBackend {
             None => ("<missing>".to_string(), 0),
         };
         let mut keys = std::collections::BTreeSet::new();
+        let mut tables = std::collections::BTreeSet::new();
         let mut after = None;
         loop {
             let page = operator.sample_quarantined(target, after, 100).await?;
             let Some(last) = page.last() else { break };
             after = Some((last.src_table.clone(), last.key.clone()));
-            keys.extend(page.into_iter().map(|row| row.key));
+            for row in page {
+                tables.insert(row.src_table);
+                keys.insert(row.key);
+            }
         }
         Ok(HeldKeyReport {
             status,
             count,
             keys,
+            tables,
         })
     }
 

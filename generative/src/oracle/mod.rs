@@ -959,6 +959,85 @@ pub async fn sql_oracle_per_row(
     Ok((rows, raised))
 }
 
+/// [`sql_oracle_per_row`] for a 1-1 `JOIN` or star: the definition's own
+/// query ([`render_join_one_to_one_select`]), keyed by the `FROM` table's
+/// primary key, and the `FROM` rows whose fields raise a data exception. A
+/// field reading a joined table raises for the `FROM` row it is computed
+/// on, so every raised key is a key of the `FROM` table. A `FROM` row the
+/// query keeps no row for (an unmatched `INNER` position) neither has a row
+/// nor raises.
+pub async fn join_one_to_one_sql_oracle_per_row(
+    pool: &Pool,
+    def: &TransformDef,
+    pk_column: &str,
+) -> Result<(Rows, std::collections::BTreeSet<String>), OracleError> {
+    assert!(
+        matches!(def.key_space, KeySpace::JoinOneToOne(_)) && def.source_key.is_none(),
+        "the per-row JOIN oracle models a 1-1 JOIN over the FROM table's primary key"
+    );
+    let mut raised = std::collections::BTreeSet::new();
+    match join_one_to_one_sql_oracle(pool, def, pk_column, &table_sql).await {
+        Ok(rows) => return Ok((rows, raised)),
+        Err(err) if !is_data_exception(&err) => return Err(err),
+        Err(_) => {}
+    }
+    let client = pool.get().await?;
+    let def = &as_persisted(&client, def).await?;
+    let source = table_sql(&def.source, def.explicit_source_schema.as_deref());
+    let pk = format!("{}.{}", quote_ident(&def.source), quote_ident(pk_column));
+    let keys = client
+        .query(
+            format!("select {pk}::text from {source} order by 1").as_str(),
+            &[],
+        )
+        .await?;
+    let one_row = format!(
+        "{} {} {pk}::text = $1",
+        render_join_one_to_one_select(def, pk_column),
+        if def.predicate == Predicate::True {
+            "where"
+        } else {
+            "and"
+        }
+    );
+    let mut rows: Rows = BTreeMap::new();
+    for key in keys {
+        let key: String = key.get(0);
+        match client.query_opt(one_row.as_str(), &[&key]).await {
+            Ok(Some(db_row)) => {
+                let by_column = def
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, field)| (field.name.clone(), db_row.get::<_, Option<String>>(i + 1)))
+                    .collect();
+                rows.insert(key, by_column);
+            }
+            Ok(None) => {}
+            Err(err) if is_pg_data_exception(&err) => {
+                raised.insert(key);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok((rows, raised))
+}
+
+/// Diffs a 1-1 `JOIN`'s `target` (its fields, keyed by the `FROM` table's
+/// primary key) against `expected`, byte for byte, as [`check_over`] does.
+pub fn compare_join_one_to_one(
+    program: &Program,
+    def: &TransformDef,
+    target: &Rows,
+    expected: &Rows,
+) -> OracleReport {
+    OracleReport {
+        target_vs_sql: diff(&def.target, expected, target, &|_| Comparison::Exact),
+        definition_states: Vec::new(),
+        program: format!("{program:#?}"),
+    }
+}
+
 /// Whether `err` is a Postgres data exception (SQLSTATE class `22`), the
 /// class a field's computation raises for a row.
 fn is_data_exception(err: &OracleError) -> bool {
