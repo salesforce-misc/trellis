@@ -552,6 +552,26 @@ impl JoinShape {
             .join(" and ")
     }
 
+    /// What `M` entry `alias` at `position` holds of its `b` row, as text:
+    /// the record of its key and every column a field or the `WHERE` reads,
+    /// `NULL` for a tombstone. Compared as a record's text, as a target row
+    /// is (ADR-0020): two values the type's `=` calls equal can still render
+    /// differently. The cast is not [`super::one_to_one_render::by_text`]:
+    /// its plant drops the cast, and the page reads this as text.
+    fn m_content_sql(&self, position: Position, alias: &str) -> String {
+        let columns: Vec<String> = self
+            .joined(position)
+            .m_columns
+            .iter()
+            .map(|c| format!("{alias}.{}", quote_ident(&c.name)))
+            .collect();
+        format!(
+            "case when {alias}.{tomb} then null else row({columns})::text end",
+            tomb = quote_ident(schema::TOMBSTONE_COLUMN),
+            columns = columns.join(", "),
+        )
+    }
+
     /// The row of `R`'s entry `r` and, at each position, the newest live `M`
     /// entry on its key there (a `LEFT JOIN LATERAL` per position, aliased
     /// [`b_alias`]), and the lateral row `s` the fields read. `from` is the
@@ -1198,7 +1218,15 @@ pub(crate) async fn apply_page(
     for p in &shape.positions {
         let i = p.position.index();
         let fan_keys = if plan.fan_out {
-            fan_out_keys(txn, shape, p, &b_changed[i], &b_locked[i].1).await?
+            fan_out_keys(
+                txn,
+                shape,
+                p,
+                &b_changed[i],
+                &b_locked[i].1,
+                &b_locked[i].0.keys,
+            )
+            .await?
         } else {
             BTreeSet::new()
         };
@@ -1963,7 +1991,7 @@ async fn lock_side(
     predicate: bool,
     (k, fan_k): (&PageKeys, &PageKeys),
     fan: &[PageKeys],
-) -> Result<(ledger::Inserted, HashMap<String, KeyText>), ApplyError> {
+) -> Result<(ledger::Inserted, HashMap<String, HeldEntry>), ApplyError> {
     let first = fan.first().and_then(|keys| fan_lock(shape, keys, 2));
     if records.is_empty() && fan.iter().all(|keys| keys.iter().all(BTreeSet::is_empty)) {
         return Ok((ledger::Inserted::default(), HashMap::new()));
@@ -2034,24 +2062,36 @@ async fn lock_side(
     Ok((inserted, held))
 }
 
+/// A joined table's locked entry as the page found it: the key it holds
+/// (`None` for a `NULL` part) and what it holds ([`JoinShape::m_content_sql`]).
+#[derive(Debug)]
+struct HeldEntry {
+    key: Option<KeyText>,
+    content: Option<String>,
+}
+
 /// Checks that the key each `keys` entry of `side`'s ledger holds at every
 /// position, now that the page has locked them, is in the page's set
 /// ([`key_moved`]: K, `k`, for `FROM` entries, the fan-out keys `fan_k` for
 /// a joined table's): one outside it moved after the set was read. Returns
-/// each entry's held key, for a joined side (none for a `NULL` part; a
-/// `FROM` entry's keys are only checked).
+/// each entry as it was, for a joined side (a `FROM` entry's keys are only
+/// checked).
 async fn check_held_keys(
     txn: &Transaction<'_>,
     shape: &JoinShape,
     side: Side,
     keys: &[&str],
     (k, fan_k): (&PageKeys, &PageKeys),
-) -> Result<HashMap<String, KeyText>, ApplyError> {
+) -> Result<HashMap<String, HeldEntry>, ApplyError> {
     let n = shape.side_key(side).len();
+    let content = match side {
+        Side::From => "null::text".to_string(),
+        Side::Joined(position) => shape.m_content_sql(position, "l"),
+    };
     let rows = super::ledger::query_by_entry_key(
         txn,
         &format!(
-            "select l.{key}, {texts} from {ledger} l where l.{key} = any($1::text[])",
+            "select l.{key}, {content}, {texts} from {ledger} l where l.{key} = any($1::text[])",
             texts = shape.key_texts(side, "l").join(", "),
             ledger = shape.ledger(side).ident,
             key = quote_ident(schema::KEY_COLUMN)
@@ -2059,12 +2099,18 @@ async fn check_held_keys(
         &[&keys],
     )
     .await?;
-    let parts: Vec<Vec<Option<String>>> = rows.iter().map(|row| key_parts(row, 1, n)).collect();
-    let held: HashMap<String, KeyText> = match side {
+    let parts: Vec<Vec<Option<String>>> = rows.iter().map(|row| key_parts(row, 2, n)).collect();
+    let held: HashMap<String, HeldEntry> = match side {
         Side::From => HashMap::new(),
         Side::Joined(_) => rows
             .iter()
-            .filter_map(|row| Some((row.get::<_, String>(0), key_of(row, 1, n)?)))
+            .map(|row| {
+                let entry = HeldEntry {
+                    key: key_of(row, 2, n),
+                    content: row.get(1),
+                };
+                (row.get::<_, String>(0), entry)
+            })
             .collect(),
     };
     // Test-only: a key that moves on every attempt. See `super::interleave`.
@@ -2350,38 +2396,72 @@ async fn write_entries(
 }
 
 /// The keys at position `at` a page's changes of its joined table fan out
-/// on: each changed `M` entry's key before the page (`held`, read under its
-/// entry lock) and after it (read back from `M`). Every one is in K, so the
-/// page holds its `J` lock.
+/// on: the key before the page (`held`, read under its entry lock) and after
+/// it (read back from `M`) of each changed entry whose change can move a
+/// recompute. That is an entry the page inserted (`inserted`), one whose
+/// content ([`JoinShape::m_content_sql`]: its key, every column a field or
+/// the `WHERE` reads, and whether it is live) changed, and a live one whose
+/// key holds another live entry, since its new applied position may make it
+/// the newest there ([`JoinShape::joined_sql`]). Any other change leaves
+/// every row's recompute as it was. Every key is in K, so the page holds its
+/// `J` lock.
 async fn fan_out_keys(
     txn: &Transaction<'_>,
     shape: &JoinShape,
     at: &JoinedPosition,
     changed: &HashSet<String>,
-    held: &HashMap<String, KeyText>,
+    held: &HashMap<String, HeldEntry>,
+    inserted: &HashSet<String>,
 ) -> Result<BTreeSet<KeyText>, ApplyError> {
     if changed.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let mut keys: BTreeSet<KeyText> = changed
-        .iter()
-        .filter_map(|k| held.get(k))
-        .cloned()
-        .collect();
     let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+    let key = quote_ident(schema::KEY_COLUMN);
+    let tomb = quote_ident(schema::TOMBSTONE_COLUMN);
+    let same_key: Vec<String> = at
+        .m_key
+        .iter()
+        .map(|c| format!("o.{c} = l.{c}", c = quote_ident(c)))
+        .collect();
     let rows = super::ledger::query_by_entry_key(
         txn,
         &format!(
-            "select {texts} from {m} l where l.{key} = any($1::text[]) and not l.{tomb}",
+            "select l.{key}, {content}, \
+                    not l.{tomb} and exists (select 1 from {m} o \
+                        where {same_key} and o.{key} <> l.{key} and not o.{tomb}), \
+                    {texts} \
+             from {m} l where l.{key} = any($1::text[])",
+            content = shape.m_content_sql(at.position, "l"),
+            same_key = same_key.join(" and "),
             texts = shape.key_texts(Side::Joined(at.position), "l").join(", "),
             m = at.m.ident,
-            key = quote_ident(schema::KEY_COLUMN),
-            tomb = quote_ident(schema::TOMBSTONE_COLUMN),
         ),
         &[&changed],
     )
     .await?;
-    keys.extend(rows.iter().filter_map(|row| key_of(row, 0, at.key.len())));
+    let mut keys = BTreeSet::new();
+    let mut read: HashSet<String> = HashSet::with_capacity(rows.len());
+    for row in &rows {
+        let entry: String = row.get(0);
+        read.insert(entry.clone());
+        let content: Option<String> = row.get(1);
+        let shared: Option<bool> = row.get(2);
+        let before = held.get(&entry);
+        let moves = inserted.contains(&entry)
+            || before.is_none_or(|b| b.content != content)
+            || shared == Some(true);
+        if !moves {
+            continue;
+        }
+        keys.extend(before.and_then(|b| b.key.clone()));
+        keys.extend(key_of(row, 3, at.key.len()));
+    }
+    // An entry the page changed is still in `M`; were one not, its key
+    // before the page still fans out.
+    for entry in changed.iter().filter(|e| !read.contains(**e)) {
+        keys.extend(held.get(*entry).and_then(|b| b.key.clone()));
+    }
     Ok(keys)
 }
 

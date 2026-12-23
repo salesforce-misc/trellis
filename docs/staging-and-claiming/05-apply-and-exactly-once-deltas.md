@@ -381,7 +381,10 @@ changes its basis hasn't counted, as a group does. A 1-1 `JOIN` target
 (`staging::join_one_to_one`, ADR-0021) applies last, over
 [its hidden state](#a-1-1-joins-hidden-state); it rewrites the target row of
 each changed `FROM` row, and of the other rows on a joined key the page
-changed.
+changed. A joined row's change fans out only when it changes what that
+table's `M` holds (the join key, a column a field or the `WHERE` reads, or
+the row's presence), or when its key holds a second live entry, whose order
+it may change.
 Both are built by their plan job's one absolute write
 ([builds](builds.md#an-aggregates-or-a-joins-build)).
 

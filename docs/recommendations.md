@@ -374,7 +374,8 @@ the number of root rows on it and the threshold, which is 250,000 rows per
 key unless `TRELLIS_ONE_TO_ONE_JOIN_FAN_OUT_WARNING` sets another
 ([status reference](status-reference.md#join)). `trellis
 status` prints each as a warning line. The warning fires on a key that is already
-large; a lookup under the threshold still costs its fan-out on every edit.
+large; a lookup under the threshold still costs its fan-out on every edit of a
+column the transform reads.
 
 Materializing a join pays on every write to the joined table, and joining at
 query time pays on every read of the joined data. Which is cheaper depends on
