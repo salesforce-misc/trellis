@@ -27,7 +27,10 @@
 //! - `self_check` doesn't vouch for a target with a pending fan-out, and
 //!   waits for it;
 //! - the generative suite's hidden-state snapshot reads the marker, with the
-//!   key's rows exact up to its cursor and stale past it.
+//!   key's rows exact up to its cursor and stale past it;
+//! - a `b` change fans out only when it changes what `M` holds (a column a
+//!   field or the `WHERE` reads, the join key, the row's presence) or the
+//!   key holds a second live entry; any other change leaves no marker.
 
 use crate::support::drain_driver;
 
@@ -40,7 +43,7 @@ use trellis::{Config, Trellis, TrellisOptions};
 const DDL: &str = "create table public.a (id integer primary key, k integer, x integer, \
                        y text); \
                    create table public.b (id integer primary key, k integer, w integer, \
-                       tag text); \
+                       tag text, note text); \
                    create unique index on public.b (k); \
                    create index on public.a (k)";
 
@@ -84,6 +87,19 @@ impl Kind {
 
 /// `kind` over `a_rows` and `b_rows`, built and live, `a` and `b` captured.
 async fn start_with(kind: Kind, a_rows: &str, b_rows: &str) -> Driver {
+    start_beside(kind, a_rows, b_rows, &[]).await
+}
+
+/// [`start_with`] with the `extra` definitions installed beside `kind`.
+async fn start_beside(kind: Kind, a_rows: &str, b_rows: &str, extra: &[&str]) -> Driver {
+    let definition = format!(
+        "TRANSFORM {} FROM public.a {} JOIN public.b ON a.k = b.k \
+         SELECT a.x + COALESCE(b.w, 0) AS total, b.tag AS tag, a.y AS y",
+        kind.name(),
+        kind.word()
+    );
+    let mut definitions = vec![definition.as_str()];
+    definitions.extend_from_slice(extra);
     let d = Driver::start(
         &format!(
             "{DDL}; insert into public.a values {a_rows}; insert into public.b values {b_rows}"
@@ -93,13 +109,9 @@ async fn start_with(kind: Kind, a_rows: &str, b_rows: &str) -> Driver {
             ("k", int4()),
             ("x", int4()),
             ("y", ValueType::Text),
+            ("note", ValueType::Text),
         ],
-        &[&format!(
-            "TRANSFORM {} FROM public.a {} JOIN public.b ON a.k = b.k \
-             SELECT a.x + COALESCE(b.w, 0) AS total, b.tag AS tag, a.y AS y",
-            kind.name(),
-            kind.word()
-        )],
+        &definitions,
         &["public.a", "public.b"],
     )
     .await;
@@ -766,6 +778,411 @@ async fn the_hidden_snapshot_under_a_pending_fan_out_is_exact_up_to_its_cursor()
             assert_eq!(row.map(|r| &r.values), want, "{kind:?}");
         }
         assert_exact(&mut d, kind, "the fan-out").await;
+    }
+}
+
+/// `kind`'s `M` entry of `b` row `id`, as `(applied position, join key,
+/// tombstone)`.
+async fn m_entry(d: &Driver, kind: Kind, id: i32) -> Vec<String> {
+    let m: String = d
+        .ctl
+        .query_one(
+            "select 'join1_' || id || '_m' from transform_definitions where target_table = $1",
+            &[&kind.target()],
+        )
+        .await
+        .expect("the definition")
+        .get(0);
+    d.rows(&format!(
+        "select __applied_lsn::text, k, __tombstone from {m} where __from_key = '{id}'"
+    ))
+    .await
+}
+
+/// [`start`] with a plain 1-1 target that reads `b.note`, which the JOIN
+/// doesn't: capture images a column only some transform reads, so without
+/// it an update of `note` alone stages nothing.
+async fn start_imaging_note(kind: Kind) -> Driver {
+    start_beside(
+        kind,
+        A_ROWS,
+        B_ROWS,
+        &["TRANSFORM b_notes FROM public.b SELECT note AS note"],
+    )
+    .await
+}
+
+/// Runs chunks until none is left.
+async fn all_chunks(d: &Driver) {
+    while trellis::staging::one_to_one_join_fan_out_step(d.pool())
+        .await
+        .expect("a step")
+        == OneToOneJoinFanOutStep::Chunk
+    {}
+}
+
+/// A `b` change to a column no field reads (`note`) applies to `M` (its
+/// applied position advances, so I2 orders the next change against it) but
+/// leaves no marker and the key's rows as they were, and a token past it
+/// converges at once. A change to a column a field reads still fans out,
+/// and so does a change of the join key alone, on its old key and its new.
+#[tokio::test]
+async fn a_b_change_fans_out_only_when_it_changes_a_column_the_transform_reads() {
+    for kind in KINDS {
+        let mut d = start_imaging_note(kind).await;
+        // The first page after the build Re-derives, leaving no applied
+        // position: the second is an Apply.
+        step(&mut d, "update public.b set note = 'first' where id = 1").await;
+        let before = m_entry(&d, kind, 1).await;
+        step(&mut d, "update public.b set note = 'unread' where id = 1").await;
+        let after_unread = token(&d).await;
+        let after = m_entry(&d, kind, 1).await;
+        assert_ne!(
+            before, after,
+            "{kind:?}: the entry's applied position moved"
+        );
+        assert!(
+            after[0].ends_with(",10,f)"),
+            "{kind:?}: on key 10, live: {after:?}"
+        );
+        assert!(
+            markers(&d, kind).await.is_empty(),
+            "{kind:?}: an unread column fans out nothing"
+        );
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "ten"),
+            "{kind:?}"
+        );
+        assert!(converged(&d, after_unread).await, "{kind:?}");
+
+        step(&mut d, "update public.b set tag = 'read' where id = 1").await;
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: a read column fans out"
+        );
+        all_chunks(&d).await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "read"),
+            "{kind:?}"
+        );
+
+        // The key alone: key 10's seven rows lose their `b` row, past one
+        // chunk, and key 30 has none.
+        step(&mut d, "update public.b set k = 30 where id = 1").await;
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: a join key change fans out on its old key"
+        );
+        assert_exact(&mut d, kind, "a join key change").await;
+        // And back onto key 10, where it fans out on its new key.
+        step(&mut d, "update public.b set k = 10 where id = 1").await;
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: a join key change fans out on its new key"
+        );
+        assert_exact(&mut d, kind, "a join key change back").await;
+    }
+}
+
+/// A `b` row's delete and insert change what `M` holds, whatever columns
+/// they carry: both fan out.
+#[tokio::test]
+async fn a_b_row_that_appears_or_vanishes_fans_out() {
+    for kind in KINDS {
+        let mut d = start(kind).await;
+        step(&mut d, "delete from public.b where id = 1").await;
+        assert_eq!(markers(&d, kind).await, ["({10},1,)"], "{kind:?}");
+        assert_exact(&mut d, kind, "the delete").await;
+        step(&mut d, "insert into public.b values (1, 10, 100, 'ten')").await;
+        assert_eq!(markers(&d, kind).await, ["({10},1,)"], "{kind:?}");
+        assert_exact(&mut d, kind, "the insert").await;
+    }
+}
+
+/// A change to what `M` holds of a row that nothing else changes: its
+/// applied position alone, while a second live entry shares its key (a
+/// hand-off applied out of order). Which entry is newest decides the key's
+/// rows, so it fans out. `b` row 1 leaves key 10 (batch 1), row 3 takes it
+/// (batch 2) and leaves (batch 3), and row 1 comes back with only an unread
+/// column changed (batch 4). Draining 2 then 4 leaves row 1's entry holding
+/// what it held before, with row 3's live on key 10 too and older.
+#[tokio::test]
+async fn an_unread_change_fans_out_while_its_key_holds_a_second_live_entry() {
+    for kind in KINDS {
+        let mut d = start_imaging_note(kind).await;
+        write(&d, "update public.b set k = 11 where id = 1").await;
+        let b1 = d.seal().await;
+        write(&d, "insert into public.b values (3, 10, 300, 'thirty')").await;
+        let b2 = d.seal().await;
+        write(&d, "update public.b set k = 12 where id = 3").await;
+        let b3 = d.seal().await;
+        write(&d, "update public.b set k = 10, note = 'back' where id = 1").await;
+        let b4 = d.seal().await;
+
+        d.drain(b2, "row 3 takes key 10").await;
+        all_chunks(&d).await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 300, "thirty"),
+            "{kind:?}: row 3's entry is the newest on key 10"
+        );
+        d.drain(b4, "row 1 comes back").await;
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: row 1's entry is now the newest on key 10"
+        );
+        all_chunks(&d).await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "ten"),
+            "{kind:?}"
+        );
+        d.drain(b1, "row 1's refused move").await;
+        d.drain(b3, "row 3 leaves").await;
+        assert_exact(&mut d, kind, "the hand-off").await;
+    }
+}
+
+/// How many of `kind`'s `R` entries on key `k` no transaction holds locked.
+async fn r_unlocked_on(d: &Driver, kind: Kind, k: i32) -> i64 {
+    let id: i64 = d
+        .ctl
+        .query_one(
+            "select id from transform_definitions where target_table = $1",
+            &[&kind.target()],
+        )
+        .await
+        .expect("the definition")
+        .get(0);
+    d.ctl
+        .query_one(
+            &format!(
+                "select count(*) from (select 1 from join1_{id}_r where k = $1 \
+                 for update skip locked) s"
+            ),
+            &[&k],
+        )
+        .await
+        .expect("probe R's locks")
+        .get(0)
+}
+
+/// A page's fan-out budget and `R` locks go to the keys whose changes can
+/// move a recompute. With a chunk of seven, key 10 (seven rows) would use
+/// the whole budget and push key 20 (one row) to a marker. Its change is to
+/// a column no field reads (old and new image agree on what `M` holds), so
+/// it is left out before the lock: key 20 is recomputed in the page, and key
+/// 10's `R` entries are never locked.
+#[tokio::test]
+async fn a_change_no_field_reads_leaves_the_budget_and_r_locks_to_keys_that_fan_out() {
+    for kind in KINDS {
+        let mut d = start_imaging_note(kind).await;
+        d.set_fan_out_chunk_rows(7);
+        // The first page after the build Re-derives: the next is an Apply.
+        step(
+            &mut d,
+            "update public.b set note = 'first' where id in (1, 2)",
+        )
+        .await;
+        write(
+            &d,
+            "update public.b set note = 'unread' where id = 1; \
+             update public.b set w = 201 where id = 2",
+        )
+        .await;
+        let batch = d.seal().await;
+        let target = kind.target();
+        let mut page = d
+            .drain_frozen(
+                batch,
+                "page",
+                &[(PausePoint::BeforeJoin1Recompute, &target)],
+            )
+            .await;
+        page.reached(PausePoint::BeforeJoin1Recompute).await;
+        assert_eq!(
+            r_unlocked_on(&d, kind, 10).await,
+            7,
+            "{kind:?}: the page leaves key 10's R entries unlocked"
+        );
+        assert_eq!(
+            r_unlocked_on(&d, kind, 20).await,
+            0,
+            "{kind:?}: the page holds key 20's R entry"
+        );
+        d.release(&mut page, PausePoint::BeforeJoin1Recompute).await;
+        page.finish().await;
+        assert!(
+            markers(&d, kind).await.is_empty(),
+            "{kind:?}: key 20 fit the budget"
+        );
+        assert_eq!(
+            d.rows(&format!("select id, total from {target} where id = 8"))
+                .await,
+            ["(8,209)"],
+            "{kind:?}: the page recomputed key 20"
+        );
+        assert_exact(&mut d, kind, "the unread and read changes").await;
+    }
+}
+
+/// A change to a column no field reads, drained ahead of an earlier change
+/// to a read column, moves the key's recompute: `M` still holds the old tag.
+/// Its post-image differs from what `M` holds, so the key stays a budget
+/// candidate and the page recomputes it itself, with no marker.
+#[tokio::test]
+async fn an_unread_change_ahead_of_an_earlier_read_change_is_recomputed_in_the_page() {
+    for kind in KINDS {
+        let mut d = start_imaging_note(kind).await;
+        d.set_fan_out_chunk_rows(100);
+        step(&mut d, "update public.b set note = 'first' where id = 1").await;
+        write(&d, "update public.b set tag = 'read' where id = 1").await;
+        let b1 = d.seal().await;
+        write(&d, "update public.b set note = 'unread' where id = 1").await;
+        let b2 = d.seal().await;
+        d.drain(b2, "the unread change first").await;
+        assert!(
+            markers(&d, kind).await.is_empty(),
+            "{kind:?}: key 10 fit the budget"
+        );
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "read"),
+            "{kind:?}: the page recomputed key 10"
+        );
+        d.drain(b1, "the earlier read change").await;
+        assert_exact(&mut d, kind, "the out-of-order pair").await;
+    }
+}
+
+/// A key left out of the budget because its change's post-image is what `M`
+/// held, unlocked, still fans out when `M` changed before the page's `J`
+/// lock: through a marker, though the key would fit the budget.
+#[tokio::test]
+async fn a_key_left_out_of_the_budget_that_moves_after_the_lock_fans_out_through_a_marker() {
+    for kind in KINDS {
+        let mut d = start(kind).await;
+        d.set_fan_out_chunk_rows(100);
+        step(&mut d, "update public.b set tag = 'y' where id = 1").await;
+        write(&d, "update public.b set tag = 'z' where id = 1").await;
+        let b1 = d.seal().await;
+        write(&d, "update public.b set tag = 'y' where id = 1").await;
+        let b2 = d.seal().await;
+        let target = kind.target();
+        // `M` holds tag `y`, the later change's post-image: key 10 is left
+        // out of its page's budget.
+        let mut late = d
+            .drain_frozen(b2, "late", &[(PausePoint::BeforeJoin1Lock, &target)])
+            .await;
+        late.reached(PausePoint::BeforeJoin1Lock).await;
+        d.drain(b1, "the earlier change, in between").await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "z"),
+            "{kind:?}: the earlier change recomputed key 10 in its page"
+        );
+        d.release(&mut late, PausePoint::BeforeJoin1Lock).await;
+        late.finish().await;
+        assert_eq!(
+            markers(&d, kind).await,
+            ["({10},1,)"],
+            "{kind:?}: M moved from z back to y, so key 10 fans out, through a marker"
+        );
+        all_chunks(&d).await;
+        assert_eq!(
+            key_rows(&d, kind).await,
+            joined(1..=7, 100, "y"),
+            "{kind:?}"
+        );
+        assert_exact(&mut d, kind, "the change left out of the budget").await;
+    }
+}
+
+/// A column only the `WHERE` reads is a column the transform reads: a change
+/// to it fans out, moving the key's rows out of the target and back. A
+/// column only another transform reads (`w`, imaged for `b_ws`) fans out
+/// nothing.
+#[tokio::test]
+async fn a_column_only_the_where_reads_fans_out() {
+    for kind in KINDS {
+        let target = format!("public.{}w", kind.name());
+        let mut d = Driver::start(
+            &format!(
+                "{DDL}; insert into public.a values {A_ROWS}; insert into public.b values {B_ROWS}"
+            ),
+            &[
+                ("id", int4()),
+                ("k", int4()),
+                ("w", int4()),
+                ("y", ValueType::Text),
+                ("note", ValueType::Text),
+            ],
+            &[
+                &format!(
+                    "TRANSFORM {}w FROM public.a {} JOIN public.b ON a.k = b.k \
+                     SELECT a.y AS y WHERE b.note IS DISTINCT FROM 'hide'",
+                    kind.name(),
+                    kind.word()
+                ),
+                "TRANSFORM b_ws FROM public.b SELECT w AS w",
+            ],
+            &["public.a", "public.b"],
+        )
+        .await;
+        d.set_fan_out_chunk_rows(CHUNK);
+        let markers = async |d: &Driver| {
+            d.rows(
+                "select p.join_key from join1_fan_out p \
+                 join transform_definitions d on d.id = p.transform_id \
+                 where d.target_table <> 'public.b_ws'",
+            )
+            .await
+        };
+        let on_key =
+            format!("select count(*) from {target} t join public.a a using (id) where a.k = 10");
+        let exact = async |d: &mut Driver, after: &str| {
+            all_chunks(d).await;
+            d.settle().await;
+            let actual = d
+                .rows(&format!("select id, y from {target} order by id"))
+                .await;
+            let expected = d
+                .rows(&format!(
+                    "select a.id, a.y from public.a a {} join public.b b on a.k = b.k \
+                     where b.note is distinct from 'hide' order by a.id",
+                    kind.word()
+                ))
+                .await;
+            assert_eq!(actual, expected, "{kind:?} after {after}");
+        };
+        assert_eq!(d.rows(&on_key).await, ["(7)"], "{kind:?}");
+
+        step(&mut d, "update public.b set note = 'hide' where id = 1").await;
+        assert_eq!(
+            markers(&d).await,
+            ["({10})"],
+            "{kind:?}: the WHERE reads note"
+        );
+        exact(&mut d, "hiding key 10").await;
+        assert_eq!(d.rows(&on_key).await, ["(0)"], "{kind:?}");
+
+        step(&mut d, "update public.b set w = 5 where id = 1").await;
+        assert!(
+            markers(&d).await.is_empty(),
+            "{kind:?}: no field nor the WHERE reads w"
+        );
+        exact(&mut d, "an unread column").await;
+
+        step(&mut d, "update public.b set note = null where id = 1").await;
+        assert_eq!(markers(&d).await, ["({10})"], "{kind:?}");
+        exact(&mut d, "showing key 10").await;
+        assert_eq!(d.rows(&on_key).await, ["(7)"], "{kind:?}");
     }
 }
 

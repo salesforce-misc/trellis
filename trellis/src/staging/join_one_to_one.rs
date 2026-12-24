@@ -552,6 +552,26 @@ impl JoinShape {
             .join(" and ")
     }
 
+    /// What `M` entry `alias` at `position` holds of its `b` row, as text:
+    /// the record of its key and every column a field or the `WHERE` reads,
+    /// `NULL` for a tombstone. Compared as a record's text, as a target row
+    /// is (ADR-0020): two values the type's `=` calls equal can still render
+    /// differently. The cast is not [`super::one_to_one_render::by_text`]:
+    /// its plant drops the cast, and the page reads this as text.
+    fn m_content_sql(&self, position: Position, alias: &str) -> String {
+        let columns: Vec<String> = self
+            .joined(position)
+            .m_columns
+            .iter()
+            .map(|c| format!("{alias}.{}", quote_ident(&c.name)))
+            .collect();
+        format!(
+            "case when {alias}.{tomb} then null else row({columns})::text end",
+            tomb = quote_ident(schema::TOMBSTONE_COLUMN),
+            columns = columns.join(", "),
+        )
+    }
+
     /// The row of `R`'s entry `r` and, at each position, the newest live `M`
     /// entry on its key there (a `LEFT JOIN LATERAL` per position, aliased
     /// [`b_alias`]), and the lateral row `s` the fields read. `from` is the
@@ -1041,12 +1061,26 @@ pub(crate) async fn apply_page(
     let mut root_k = shape.empty_keys();
     if !a.is_empty() {
         let live = live_keys(txn, shape, Side::From, &shape.pk, &a_rederive).await?;
-        key_set(txn, shape, Side::From, &a, &live, &mut root_k).await?;
+        key_set(txn, shape, Side::From, &a, &live, &[], &mut root_k, None).await?;
     }
+    // The joined keys, and of them the fan-out budget's candidates: the keys
+    // of the changes that may move a recompute ([`key_set`]).
     let mut joined_k = shape.empty_keys();
+    let mut candidates = shape.empty_keys();
     for (side, i) in joined_sides() {
         let live = live_keys(txn, shape, side, &m_pk[i], &b_rederive[i]).await?;
-        key_set(txn, shape, side, &b[i], &live, &mut joined_k).await?;
+        let checked = checked_changes(&b[i]);
+        key_set(
+            txn,
+            shape,
+            side,
+            &b[i],
+            &live,
+            &checked,
+            &mut joined_k,
+            Some(&mut candidates),
+        )
+        .await?;
     }
     let k: PageKeys = root_k
         .iter()
@@ -1086,10 +1120,12 @@ pub(crate) async fn apply_page(
     // 4. The `R` entries, the root's and every position's fan-out rows in
     // one statement (the R-entry rule), then each position's `M` entries in
     // position order. A joined change's fan-out keys are its keys in K, and
-    // the budget picks those the page recomputes itself, whose rows it locks.
+    // the budget picks, of the candidates, those the page recomputes itself,
+    // whose rows it locks. A key the page finds moving after the lock that
+    // the budget didn't pick goes to a pending marker.
     let fan_k: PageKeys = joined_k;
     let inline = if plan.fan_out {
-        fan_out::budget(txn, shape, &fan_k).await?
+        fan_out::budget(txn, shape, &candidates).await?
     } else {
         shape.empty_keys()
     };
@@ -1198,7 +1234,15 @@ pub(crate) async fn apply_page(
     for p in &shape.positions {
         let i = p.position.index();
         let fan_keys = if plan.fan_out {
-            fan_out_keys(txn, shape, p, &b_changed[i], &b_locked[i].1).await?
+            fan_out_keys(
+                txn,
+                shape,
+                p,
+                &b_changed[i],
+                &b_locked[i].1,
+                &b_locked[i].0.keys,
+            )
+            .await?
         } else {
             BTreeSet::new()
         };
@@ -1630,13 +1674,24 @@ async fn live_keys(
 /// entry holds for each of `records`, and the `live` keys, as the sorted set
 /// of their texts at each position ([`JoinShape::split_key`]). Each key is
 /// cast to `J`'s types. A key with a `NULL` part is left out.
+///
+/// With `fan`, each key a record may move a recompute on (a `live` key
+/// always) is also added to it, the page's fan-out budget candidates. A
+/// record of `checked` ([`checked_changes`]) can't move one while `M` stays
+/// as this unlocked read finds it, and its keys are left out, when its entry
+/// is live, holds its post-image's text in every column `M` holds, and is
+/// the only live entry on its key: what [`fan_out_keys`] checks after the
+/// lock, under which a left-out key that does move goes to a marker.
+#[allow(clippy::too_many_arguments)]
 async fn key_set(
     txn: &Transaction<'_>,
     shape: &JoinShape,
     side: Side,
     records: &BTreeMap<&str, &Record>,
     live: &[Vec<Option<String>>],
+    checked: &[&str],
     k: &mut PageKeys,
+    mut fan: Option<&mut PageKeys>,
 ) -> Result<(), ApplyError> {
     let types = shape.side_key_types(side);
     let n = types.len();
@@ -1690,20 +1745,63 @@ async fn key_set(
     } else {
         ""
     };
+    let key = quote_ident(schema::KEY_COLUMN);
+    let ledger = &shape.ledger(side).ident;
+    // `q`: the records of `checked` that leave `M` as it is.
+    let checks = matches!(side, Side::Joined(_)) && fan.is_some();
+    let quiet = match side {
+        Side::Joined(position) if checks => {
+            let tomb = quote_ident(schema::TOMBSTONE_COLUMN);
+            let at = shape.joined(position);
+            let same: Vec<String> = at
+                .m_columns
+                .iter()
+                .map(|c| {
+                    let (name, col) = (quote_literal(&c.name), quote_ident(&c.name));
+                    format!(
+                        "u.img::jsonb ? {name} and (case when num_nulls(l.{col}) = 1 then null \
+                         else format('%s', l.{col}) end) collate \"C\" \
+                         is not distinct from (u.img::jsonb ->> {name}) collate \"C\""
+                    )
+                })
+                .collect();
+            let same_key: Vec<String> = at
+                .m_key
+                .iter()
+                .map(|c| format!("o.{c} = l.{c}", c = quote_ident(c)))
+                .collect();
+            format!(
+                "select u.k from unnest($1::text[], $2::text[]) as u(k, img) \
+                 join {ledger} l on l.{key} = u.k \
+                 where u.k = any(${}::text[]) and u.img is not null and not l.{tomb} \
+                 and {} and not exists (select 1 from {ledger} o \
+                     where {} and o.{key} <> l.{key} and not o.{tomb})",
+                4 + n,
+                same.join(" and "),
+                same_key.join(" and "),
+            )
+        }
+        _ => "select null::text as k where false".to_string(),
+    };
     let sql = format!(
-        "with ch as (select u.img::jsonb as img from unnest($2::text[]) as u(img) \
+        "with q as ({quiet}), \
+         ch as (select u.img::jsonb as img, \
+                       not exists (select 1 from q where q.k = u.k) as fan \
+                     from unnest($1::text[], $2::text[]) as u(k, img) \
                      where u.img is not null \
                      union all \
-                     select u.img::jsonb from unnest($3::text[]) as u(img) \
+                     select u.img::jsonb, not exists (select 1 from q where q.k = u.k) \
+                     from unnest($1::text[], $3::text[]) as u(k, img) \
                      where u.img is not null), \
          cand as ( \
-             select {from_image} from ch \
+             select {from_image}, ch.fan from ch \
              union \
-             select {from_held} from {ledger} l where {held} l.{key} = any($1::text[]) \
+             select {from_held}, not exists (select 1 from q where q.k = l.{key}) \
+             from {ledger} l where {held} l.{key} = any($1::text[]) \
              union \
-             select {from_live} from unnest({live_arrays}) as lv({live_names}) \
+             select {from_live}, true from unnest({live_arrays}) as lv({live_names}) \
          ) \
-         select {texts} from cand where {present}",
+         select {texts}, bool_or(fan) from cand where {present} group by {groups}",
         from_image = from_image.join(", "),
         from_held = from_held.join(", "),
         from_live = from_live.join(", "),
@@ -1711,18 +1809,40 @@ async fn key_set(
         live_names = aliases("c").join(", "),
         texts = texts.join(", "),
         present = present.join(" or "),
-        ledger = shape.ledger(side).ident,
-        key = quote_ident(schema::KEY_COLUMN),
+        groups = (1..=n)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
     );
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![&keys, &images, &old_images];
     for column in &live_columns {
         params.push(column);
     }
+    if checks {
+        params.push(&checked);
+    }
     let rows = super::ledger::query_by_entry_key(txn, &sql, &params).await?;
     for row in &rows {
-        add_keys(shape, side, &key_parts(row, 0, n), k);
+        let parts = key_parts(row, 0, n);
+        add_keys(shape, side, &parts, k);
+        if let Some(fan) = fan.as_deref_mut()
+            && row.get::<_, bool>(n)
+        {
+            add_keys(shape, side, &parts, fan);
+        }
     }
     Ok(())
+}
+
+/// The entries of `records` (a page's changes of a joined table) that
+/// [`key_set`] checks against `M`: each Apply with a post-image. A
+/// Re-derive and a delete always stay fan-out budget candidates.
+fn checked_changes<'r>(records: &BTreeMap<&'r str, &Record>) -> Vec<&'r str> {
+    records
+        .iter()
+        .filter(|(_, r)| matches!(r.apply, Some((_, _, Some(_)))))
+        .map(|(key, _)| *key)
+        .collect()
 }
 
 /// `keys` as one text array per key column, for [`key_unnest`].
@@ -1963,7 +2083,7 @@ async fn lock_side(
     predicate: bool,
     (k, fan_k): (&PageKeys, &PageKeys),
     fan: &[PageKeys],
-) -> Result<(ledger::Inserted, HashMap<String, KeyText>), ApplyError> {
+) -> Result<(ledger::Inserted, HashMap<String, HeldEntry>), ApplyError> {
     let first = fan.first().and_then(|keys| fan_lock(shape, keys, 2));
     if records.is_empty() && fan.iter().all(|keys| keys.iter().all(BTreeSet::is_empty)) {
         return Ok((ledger::Inserted::default(), HashMap::new()));
@@ -2034,24 +2154,36 @@ async fn lock_side(
     Ok((inserted, held))
 }
 
+/// A joined table's locked entry as the page found it: the key it holds
+/// (`None` for a `NULL` part) and what it holds ([`JoinShape::m_content_sql`]).
+#[derive(Debug)]
+struct HeldEntry {
+    key: Option<KeyText>,
+    content: Option<String>,
+}
+
 /// Checks that the key each `keys` entry of `side`'s ledger holds at every
 /// position, now that the page has locked them, is in the page's set
 /// ([`key_moved`]: K, `k`, for `FROM` entries, the fan-out keys `fan_k` for
 /// a joined table's): one outside it moved after the set was read. Returns
-/// each entry's held key, for a joined side (none for a `NULL` part; a
-/// `FROM` entry's keys are only checked).
+/// each entry as it was, for a joined side (a `FROM` entry's keys are only
+/// checked).
 async fn check_held_keys(
     txn: &Transaction<'_>,
     shape: &JoinShape,
     side: Side,
     keys: &[&str],
     (k, fan_k): (&PageKeys, &PageKeys),
-) -> Result<HashMap<String, KeyText>, ApplyError> {
+) -> Result<HashMap<String, HeldEntry>, ApplyError> {
     let n = shape.side_key(side).len();
+    let content = match side {
+        Side::From => "null::text".to_string(),
+        Side::Joined(position) => shape.m_content_sql(position, "l"),
+    };
     let rows = super::ledger::query_by_entry_key(
         txn,
         &format!(
-            "select l.{key}, {texts} from {ledger} l where l.{key} = any($1::text[])",
+            "select l.{key}, {content}, {texts} from {ledger} l where l.{key} = any($1::text[])",
             texts = shape.key_texts(side, "l").join(", "),
             ledger = shape.ledger(side).ident,
             key = quote_ident(schema::KEY_COLUMN)
@@ -2059,12 +2191,18 @@ async fn check_held_keys(
         &[&keys],
     )
     .await?;
-    let parts: Vec<Vec<Option<String>>> = rows.iter().map(|row| key_parts(row, 1, n)).collect();
-    let held: HashMap<String, KeyText> = match side {
+    let parts: Vec<Vec<Option<String>>> = rows.iter().map(|row| key_parts(row, 2, n)).collect();
+    let held: HashMap<String, HeldEntry> = match side {
         Side::From => HashMap::new(),
         Side::Joined(_) => rows
             .iter()
-            .filter_map(|row| Some((row.get::<_, String>(0), key_of(row, 1, n)?)))
+            .map(|row| {
+                let entry = HeldEntry {
+                    key: key_of(row, 2, n),
+                    content: row.get(1),
+                };
+                (row.get::<_, String>(0), entry)
+            })
             .collect(),
     };
     // Test-only: a key that moves on every attempt. See `super::interleave`.
@@ -2350,38 +2488,72 @@ async fn write_entries(
 }
 
 /// The keys at position `at` a page's changes of its joined table fan out
-/// on: each changed `M` entry's key before the page (`held`, read under its
-/// entry lock) and after it (read back from `M`). Every one is in K, so the
-/// page holds its `J` lock.
+/// on: the key before the page (`held`, read under its entry lock) and after
+/// it (read back from `M`) of each changed entry whose change can move a
+/// recompute. That is an entry the page inserted (`inserted`), one whose
+/// content ([`JoinShape::m_content_sql`]: its key, every column a field or
+/// the `WHERE` reads, and whether it is live) changed, and a live one whose
+/// key holds another live entry, since its new applied position may make it
+/// the newest there ([`JoinShape::joined_sql`]). Any other change leaves
+/// every row's recompute as it was. Every key is in K, so the page holds its
+/// `J` lock.
 async fn fan_out_keys(
     txn: &Transaction<'_>,
     shape: &JoinShape,
     at: &JoinedPosition,
     changed: &HashSet<String>,
-    held: &HashMap<String, KeyText>,
+    held: &HashMap<String, HeldEntry>,
+    inserted: &HashSet<String>,
 ) -> Result<BTreeSet<KeyText>, ApplyError> {
     if changed.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let mut keys: BTreeSet<KeyText> = changed
-        .iter()
-        .filter_map(|k| held.get(k))
-        .cloned()
-        .collect();
     let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
+    let key = quote_ident(schema::KEY_COLUMN);
+    let tomb = quote_ident(schema::TOMBSTONE_COLUMN);
+    let same_key: Vec<String> = at
+        .m_key
+        .iter()
+        .map(|c| format!("o.{c} = l.{c}", c = quote_ident(c)))
+        .collect();
     let rows = super::ledger::query_by_entry_key(
         txn,
         &format!(
-            "select {texts} from {m} l where l.{key} = any($1::text[]) and not l.{tomb}",
+            "select l.{key}, {content}, \
+                    not l.{tomb} and exists (select 1 from {m} o \
+                        where {same_key} and o.{key} <> l.{key} and not o.{tomb}), \
+                    {texts} \
+             from {m} l where l.{key} = any($1::text[])",
+            content = shape.m_content_sql(at.position, "l"),
+            same_key = same_key.join(" and "),
             texts = shape.key_texts(Side::Joined(at.position), "l").join(", "),
             m = at.m.ident,
-            key = quote_ident(schema::KEY_COLUMN),
-            tomb = quote_ident(schema::TOMBSTONE_COLUMN),
         ),
         &[&changed],
     )
     .await?;
-    keys.extend(rows.iter().filter_map(|row| key_of(row, 0, at.key.len())));
+    let mut keys = BTreeSet::new();
+    let mut read: HashSet<String> = HashSet::with_capacity(rows.len());
+    for row in &rows {
+        let entry: String = row.get(0);
+        read.insert(entry.clone());
+        let content: Option<String> = row.get(1);
+        let shared: Option<bool> = row.get(2);
+        let before = held.get(&entry);
+        let moves = inserted.contains(&entry)
+            || before.is_none_or(|b| b.content != content)
+            || shared == Some(true);
+        if !moves {
+            continue;
+        }
+        keys.extend(before.and_then(|b| b.key.clone()));
+        keys.extend(key_of(row, 3, at.key.len()));
+    }
+    // An entry the page changed is still in `M`; were one not, its key
+    // before the page still fans out.
+    for entry in changed.iter().filter(|e| !read.contains(**e)) {
+        keys.extend(held.get(*entry).and_then(|b| b.key.clone()));
+    }
     Ok(keys)
 }
 

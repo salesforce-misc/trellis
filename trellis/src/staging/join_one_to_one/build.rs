@@ -363,7 +363,7 @@ pub(crate) async fn run_chunk(
     )
     .await?;
     let mut k = shape.empty_keys();
-    key_set(txn, shape, Side::From, &records, &live, &mut k).await?;
+    key_set(txn, shape, Side::From, &records, &live, &[], &mut k, None).await?;
     // Test-only pause point. See `super::super::interleave`.
     #[cfg(any(test, feature = "test-util"))]
     super::super::interleave::pause_at(

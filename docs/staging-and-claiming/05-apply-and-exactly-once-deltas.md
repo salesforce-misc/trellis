@@ -381,7 +381,10 @@ changes its basis hasn't counted, as a group does. A 1-1 `JOIN` target
 (`staging::join_one_to_one`, ADR-0021) applies last, over
 [its hidden state](#a-1-1-joins-hidden-state); it rewrites the target row of
 each changed `FROM` row, and of the other rows on a joined key the page
-changed.
+changed. A joined row's change fans out only when it changes what that
+table's `M` holds (the join key, a column a field or the `WHERE` reads, or
+the row's presence), or when its key holds a second live entry, whose order
+it may change.
 Both are built by their plan job's one absolute write
 ([builds](builds.md#an-aggregates-or-a-joins-build)).
 
@@ -393,15 +396,17 @@ never reads a source table while it writes: each page reads Trellis-owned
 copies of its tables, kept in the catalog schema and named by the transform's
 id. Besides the entries `R`, the per-position `M` and the lock table `J` the
 ADR lays out, it keeps **pending fan-out markers** (`join1_fan_out`), one per
-position and key whose change reaches more `a` rows than one chunk, until the
-last chunk commits.
+position and key a page's change fans out on but doesn't recompute itself
+(past one chunk of `a` rows), until the last chunk commits.
 
 Every transaction that touches a target row first holds that row's `R`
 entry, so the entry orders every pair of writers of the row whatever
 positions they write. An `a` change locks `J` at every position for its old
 and new keys; a change of the table at position `i` locks `J` at position `i`
-only, then the `R` entries of every row on its keys there, in one statement
-over every position the page touches, before it reads any `M`. A page takes
+only, then the `R` entries of every row on the keys it recomputes itself, in
+one statement over every position the page touches, before it reads any `M`.
+It leaves out a key whose changes would leave `M` as an unlocked read before
+the `J` lock finds it; a key that moves after all gets a marker. A page takes
 these locks over the union of its keys, in the
 [lock order](#lock-ordering-because-parallel-workers-will-overlap). Why each
 rule is needed at every position, and the model that checked them, is
