@@ -1093,3 +1093,139 @@ async fn a_change_from_before_an_upstream_truncate_is_refused_after_the_build() 
     assert_equal(&mut d, ROLL_ACTUAL, ROLL_ORACLE).await;
     assert_eq!(d.rows(ROLL_ACTUAL).await, ["(,9,1)"]);
 }
+
+// ------------------- a reader's Re-derive in the page that writes its upstream
+
+/// A 1-1 reader's Re-derive of a key, in a page that then writes the same
+/// key of its image-fed upstream, still applies that write when its seam
+/// row drains. The Re-derive runs first (1-1 targets settle before
+/// aggregates), so it reads the upstream row as it was before the page,
+/// while `pg_current_snapshot()` inside the page shows the page's own
+/// transaction as committed: a basis taken that way would refuse the
+/// page's own seam row as already reflected, and the reader would stay one
+/// change behind (#2543).
+#[tokio::test]
+async fn a_rederive_in_the_page_that_writes_its_upstream_keeps_the_pages_write() {
+    let mut d = start(
+        AGG_G,
+        "TRANSFORM a2 FROM public.agg SELECT total AS total, n AS n",
+        &agg_g_columns(),
+        1,
+    )
+    .await;
+    // A group-basis reader puts `agg` on the seam's image feed, so its
+    // writes reach `a2` as Applies, not Recomputes.
+    install(
+        &d,
+        "TRANSFORM roll FROM public.agg GROUP BY n WITHOUT SOURCE INDEX SELECT COUNT(*) AS c",
+        &agg_g_columns(),
+    )
+    .await;
+    trellis::intake::harness::settle_builds(d.pool()).await;
+    d.settle().await;
+    assert_eq!(hidden_tables(&d).await, 2, "on the group basis");
+    const A2: &str = "select g, total, n from public.a2 order by g";
+    const ORACLE: &str = "select g, sum(v), count(*) from public.src group by g order by g";
+    d.step_settle("insert into public.src values (1, 1, 0, 5)")
+        .await;
+    assert_equal(&mut d, A2, ORACLE).await;
+
+    // One page holds a Re-derive of `a2`'s key 1 and a source change of
+    // `agg`'s group 1.
+    d.stage_recomputes("public.agg", &["1"]).await;
+    d.write("insert into public.src values (2, 1, 0, 7)").await;
+    let batch = d.seal().await;
+    let mut page = d
+        .drain_frozen(batch, "page", &[(PausePoint::AfterEntryLock, "public.a2")])
+        .await;
+    page.reached(PausePoint::AfterEntryLock).await;
+    // A transaction that takes a later id and commits while the page is
+    // open, as any concurrent writer does: the page's own id is then below
+    // its snapshot's `xmax`.
+    d.write("begin; select pg_current_xact_id(); commit").await;
+    d.release(&mut page, PausePoint::AfterEntryLock).await;
+    page.finish().await;
+    assert_equal(&mut d, A2, ORACLE).await;
+}
+
+/// As above, with the page's source change a `TRUNCATE` and a later insert
+/// into the same group. The truncate clears `agg`'s groups before any 1-1
+/// target settles, so by the Re-derive the page has already changed `agg`,
+/// but it re-writes group 1 only after the read: its seam row for group 1
+/// must still apply.
+#[tokio::test]
+async fn a_rederive_after_an_upstream_truncate_clear_keeps_the_pages_later_write() {
+    let mut d = start(
+        AGG_G,
+        "TRANSFORM a2 FROM public.agg SELECT total AS total, n AS n",
+        &agg_g_columns(),
+        1,
+    )
+    .await;
+    install(
+        &d,
+        "TRANSFORM roll FROM public.agg GROUP BY n WITHOUT SOURCE INDEX SELECT COUNT(*) AS c",
+        &agg_g_columns(),
+    )
+    .await;
+    trellis::intake::harness::settle_builds(d.pool()).await;
+    d.settle().await;
+    const A2: &str = "select g, total, n from public.a2 order by g";
+    const ORACLE: &str = "select g, sum(v), count(*) from public.src group by g order by g";
+    d.step_settle("insert into public.src values (1, 1, 0, 5)")
+        .await;
+    assert_equal(&mut d, A2, ORACLE).await;
+
+    d.stage_recomputes("public.agg", &["1"]).await;
+    d.write("truncate public.src; insert into public.src values (2, 1, 0, 7)")
+        .await;
+    let batch = d.seal().await;
+    let mut page = d
+        .drain_frozen(batch, "page", &[(PausePoint::AfterEntryLock, "public.a2")])
+        .await;
+    page.reached(PausePoint::AfterEntryLock).await;
+    d.write("begin; select pg_current_xact_id(); commit").await;
+    d.release(&mut page, PausePoint::AfterEntryLock).await;
+    page.finish().await;
+    assert_equal(&mut d, A2, ORACLE).await;
+    assert_eq!(d.rows(A2).await, ["(1,7,1)"]);
+}
+
+/// The same for a group-basis reader that recomputes a group in a page
+/// that then writes its upstream, which settles after it (group-basis
+/// targets settle in target order, and `roll` sorts before `zagg`). Its
+/// basis would count the page's own seam side as summed, and the group
+/// would keep the recomputed value with the page's delta missing for good
+/// (#2543, open for group bases as #2544).
+#[tokio::test]
+#[ignore = "#2544: a group-basis basis still counts the page's own transaction as seen"]
+async fn a_group_recompute_in_the_page_that_writes_its_upstream_keeps_the_pages_delta() {
+    let mut d = start(
+        "TRANSFORM zagg FROM public.src GROUP BY g WITHOUT SOURCE INDEX \
+         SELECT SUM(v) AS total, COUNT(*) AS n",
+        "TRANSFORM roll FROM public.zagg GROUP BY g WITHOUT SOURCE INDEX SELECT SUM(total) AS t2",
+        &agg_g_columns(),
+        2,
+    )
+    .await;
+    const ROLL: &str = "select g, t2 from public.roll order by g";
+    const ORACLE: &str = "select g, sum(v) from public.src group by g order by g";
+    d.step_settle("insert into public.src values (1, 1, 0, 5)")
+        .await;
+    assert_equal(&mut d, ROLL, ORACLE).await;
+    d.stage_recomputes("public.zagg", &["1"]).await;
+    d.write("insert into public.src values (2, 1, 0, 7)").await;
+    let batch = d.seal().await;
+    let mut page = d
+        .drain_frozen(
+            batch,
+            "page",
+            &[(PausePoint::AfterEntryLock, "public.roll")],
+        )
+        .await;
+    page.reached(PausePoint::AfterEntryLock).await;
+    d.write("begin; select pg_current_xact_id(); commit").await;
+    d.release(&mut page, PausePoint::AfterEntryLock).await;
+    page.finish().await;
+    assert_equal(&mut d, ROLL, ORACLE).await;
+}

@@ -286,6 +286,16 @@ pub(crate) struct ReadRows {
 /// ([`super::seal::STAMP_SQL`]), in one statement. A key with no row is
 /// absent from the map. `keys` must not be empty.
 ///
+/// **The page's own transaction.** Inside the page, once a later
+/// transaction has committed, `pg_current_snapshot()` leaves the page's own
+/// xid out of `xip`, so it counts as seen. The read saw only the page's
+/// writes made before it, so unless `own_writes_read` (`source_table` is a
+/// target whose settle step already ran in the page) the snapshot
+/// lists the page's xid as in progress ([`SNAPSHOT_WITHOUT_OWN_XACT_SQL`]):
+/// the page's own seam row for the key, from a later write to the source,
+/// must apply. When the read did see it, the seam row re-applies the same
+/// image at worst.
+///
 /// **The stamp.** The read is live, so its snapshot sees changes
 /// in batches newer than the page's own, and the entries it writes must be
 /// stamped with a segment at least as new as every batch holding a change
@@ -304,12 +314,18 @@ pub(crate) async fn read_rows(
     pk: &[PrimaryKeyColumn],
     columns: &[String],
     keys: &[&str],
+    own_writes_read: bool,
 ) -> Result<ReadRows, ApplyError> {
     let query = super::apply::live_rows_query(source_table, pk, columns, keys)?;
     let sql = format!(
-        "select null::text, {stamp}::text, pg_catalog.pg_current_snapshot()::text \
+        "select null::text, {stamp}::text, {snapshot} \
          union all select m.k, m.doc::text, null from ({docs}) m",
         stamp = super::seal::STAMP_SQL,
+        snapshot = if own_writes_read {
+            "pg_catalog.pg_current_snapshot()::text"
+        } else {
+            SNAPSHOT_WITHOUT_OWN_XACT_SQL
+        },
         docs = query.docs
     );
     let mut rows: HashMap<String, String> = HashMap::new();
@@ -344,6 +360,19 @@ pub(crate) async fn read_rows(
         seg,
     })
 }
+
+/// `pg_current_snapshot()` as text, with the current transaction's xid, if
+/// it has one and the snapshot sees it, added to `xip` (and `xmin` lowered
+/// to it if need be): the snapshot as a concurrent reader would take it.
+/// `pg_snapshot`'s text form requires `xip` sorted, `xmin <= xip < xmax`.
+const SNAPSHOT_WITHOUT_OWN_XACT_SQL: &str = "(select case \
+       when x is null or not pg_catalog.pg_visible_in_snapshot(x, s) then s::text \
+       else least(pg_catalog.pg_snapshot_xmin(s), x)::text || ':' \
+         || pg_catalog.pg_snapshot_xmax(s)::text || ':' \
+         || (select pg_catalog.string_agg(v::text, ',' order by v) \
+             from (select pg_catalog.pg_snapshot_xip(s) as v union select x) u) end \
+     from (select pg_catalog.pg_current_snapshot() as s, \
+                  pg_catalog.pg_current_xact_id_if_assigned() as x) c)";
 
 /// One locked key's change to its entry: a Re-derive (`apply` `None`) or an
 /// Apply of the change at `(lsn, txid)`. `present` says whether the key has
@@ -663,6 +692,117 @@ pub(crate) async fn raise_floor(
 mod tests {
     use super::*;
     use crate::defs::join_one_to_one::HiddenTable;
+
+    async fn connect(dsn: &str) -> tokio_postgres::Client {
+        let (client, connection) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+    }
+
+    /// Opens a transaction on `client` and assigns it an xid.
+    async fn begin_with_xid(client: &tokio_postgres::Client) -> String {
+        client.batch_execute("begin").await.expect("begin");
+        client
+            .query_one("select pg_current_xact_id()::text", &[])
+            .await
+            .expect("xid")
+            .get(0)
+    }
+
+    async fn raw_snapshot(client: &tokio_postgres::Client) -> String {
+        client
+            .query_one("select pg_current_snapshot()::text", &[])
+            .await
+            .expect("raw snapshot")
+            .get(0)
+    }
+
+    /// The snapshot [`SNAPSHOT_WITHOUT_OWN_XACT_SQL`] takes on `client`, and
+    /// whether it sees each of `xids`.
+    async fn snapshot_and_visibility(
+        client: &tokio_postgres::Client,
+        xids: &[&str],
+    ) -> (String, Vec<bool>) {
+        let snapshot: String = client
+            .query_one(&format!("select {SNAPSHOT_WITHOUT_OWN_XACT_SQL}"), &[])
+            .await
+            .expect("snapshot")
+            .get(0);
+        let visible: Option<Vec<bool>> = client
+            .query_one(
+                "select array_agg(pg_visible_in_snapshot(x::xid8, $1::text::pg_snapshot) \
+                 order by o) from unnest($2::text[]) with ordinality u (x, o)",
+                &[&snapshot, &xids],
+            )
+            .await
+            .expect("visibility")
+            .get(0);
+        (snapshot, visible.unwrap_or_default())
+    }
+
+    async fn commit(client: &tokio_postgres::Client) {
+        client.batch_execute("commit").await.expect("commit");
+    }
+
+    fn next(xid: &str) -> u64 {
+        xid.parse::<u64>().expect("an xid") + 1
+    }
+
+    /// Postgres leaves the current xid out of `pg_current_snapshot()`, so it
+    /// counts as seen once a later xid committed. The rewrite lists it as in
+    /// progress, sorted among the other running xids, lowering `xmin` when
+    /// the current xid is below it. A snapshot that doesn't see it, or a
+    /// transaction with no xid, keeps Postgres's snapshot.
+    #[tokio::test]
+    async fn the_snapshot_without_its_own_transaction_lists_it_as_in_progress() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let [before, own, after, later] = [
+            connect(db.dsn()).await,
+            connect(db.dsn()).await,
+            connect(db.dsn()).await,
+            connect(db.dsn()).await,
+        ];
+
+        // No xid yet.
+        own.batch_execute("begin").await.expect("begin");
+        let raw = raw_snapshot(&own).await;
+        assert_eq!(snapshot_and_visibility(&own, &[]).await.0, raw);
+        commit(&own).await;
+
+        // Running xids below and above the own one, and a later commit.
+        let b = begin_with_xid(&before).await;
+        let o = begin_with_xid(&own).await;
+        let a = begin_with_xid(&after).await;
+        let l = begin_with_xid(&later).await;
+        commit(&later).await;
+        let (snapshot, visible) = snapshot_and_visibility(&own, &[&b, &o, &a, &l]).await;
+        assert_eq!(snapshot, format!("{b}:{}:{b},{o},{a}", next(&l)));
+        assert_eq!(visible, [false, false, false, true]);
+        for c in [&own, &before, &after] {
+            commit(c).await;
+        }
+
+        // Nothing else running: Postgres's `xmin` is above the own xid.
+        let o = begin_with_xid(&own).await;
+        let l = begin_with_xid(&later).await;
+        commit(&later).await;
+        let (snapshot, visible) = snapshot_and_visibility(&own, &[&o, &l]).await;
+        assert_eq!(snapshot, format!("{o}:{}:{o}", next(&l)));
+        assert_eq!(visible, [false, true]);
+        commit(&own).await;
+
+        // Nothing later committed: the snapshot doesn't see the own xid.
+        let o = begin_with_xid(&own).await;
+        let raw = raw_snapshot(&own).await;
+        let (snapshot, visible) = snapshot_and_visibility(&own, &[&o]).await;
+        assert_eq!((snapshot, visible), (raw, vec![false]));
+        commit(&own).await;
+    }
 
     /// A target's ledger keys everything by the target; a hidden ledger keys
     /// its floor by its own quoted ident and keeps the definition's target

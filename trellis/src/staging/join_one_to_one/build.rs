@@ -387,7 +387,19 @@ pub(crate) async fn run_chunk(
     let (placeholders, _) =
         lock_side(txn, shape, Side::From, &remaining, 0, true, (&k, &k), &[]).await?;
     let rederived: Vec<String> = remaining.keys().map(|key| key.to_string()).collect();
-    let read = rederive_read(txn, shape, Side::From, &shape.pk, &rederived, (&k, &k), 0).await?;
+    // A chunk writes only its own target, so no ring row of the table it
+    // reads carries its xid: the snapshot stays as Postgres takes it.
+    let read = rederive_read(
+        txn,
+        shape,
+        Side::From,
+        &shape.pk,
+        &rederived,
+        (&k, &k),
+        0,
+        true,
+    )
+    .await?;
     let changed = update_side(
         txn,
         shape,

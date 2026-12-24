@@ -226,7 +226,13 @@ image; Phase 3 settles each 1-1 target's records in one pass:
 2. **The Re-derive read (I1).** The Re-derived keys' source rows, each a
    jsonb object of its columns' text as an image is, and
    `pg_current_snapshot()`, in one statement, after the lock. A key with no
-   row is a delete.
+   row is a delete. Inside the page that snapshot counts the page's own
+   transaction as committed once a later one has, but the read saw only the
+   page's writes before it. So unless the source is a target the page has
+   already settled (a truncate's clear doesn't count), the snapshot lists the
+   page's own transaction as in progress: the page's seam row for the key
+   then applies, re-applying the same image at worst. A 1-1 `JOIN`'s `R` and
+   `M` reads follow the same rule.
 3. **The entries (I2).** A Re-derive sets the entry's `__basis` to the read's
    snapshot and leaves `__applied_lsn` alone. An Apply applies only
    if the I2 test above passes; it

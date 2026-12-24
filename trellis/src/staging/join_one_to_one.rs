@@ -1135,6 +1135,7 @@ pub(crate) async fn apply_page(
         &a_rederive,
         (&k, &fan_k),
         seg_seq,
+        mutations.settled(shape.table(Side::From)),
     )
     .await?;
     let mut b_read = Vec::with_capacity(b.len());
@@ -1152,6 +1153,7 @@ pub(crate) async fn apply_page(
                 &b_rederive[i],
                 (&k, &fan_k),
                 seg_seq,
+                mutations.settled(shape.table(side)),
             )
             .await?,
         );
@@ -2106,10 +2108,12 @@ struct Rederived {
 
 /// Step 5 for one side: one statement reads the live rows of `keys` (the
 /// side's Re-derives) from its table, whose primary key is `pk`, and
-/// `pg_current_snapshot()` ([`super::one_to_one_ledger::read_rows`]). A key
+/// `pg_current_snapshot()` ([`super::one_to_one_ledger::read_rows`], which
+/// `own_writes_read` goes to). A key
 /// a row has that isn't in `k` moved after the unlocked read, so the page
 /// rolls back with [`ApplyError::JoinKeyMoved`] and retries. No `keys` read
 /// nothing, and the entries are stamped with the page's `seg_seq`.
+#[allow(clippy::too_many_arguments)]
 async fn rederive_read(
     txn: &Transaction<'_>,
     shape: &JoinShape,
@@ -2118,6 +2122,7 @@ async fn rederive_read(
     keys: &[String],
     k: (&PageKeys, &PageKeys),
     seg_seq: i64,
+    own_writes_read: bool,
 ) -> Result<Rederived, ApplyError> {
     if keys.is_empty() {
         return Ok(Rederived {
@@ -2137,7 +2142,16 @@ async fn rederive_read(
         Side::From => shape.target.as_str(),
         Side::Joined(position) => shape.joined(position).m.label.as_str(),
     };
-    let read = ledger::read_rows(txn, label, shape.table(side), pk, &names, &refs).await?;
+    let read = ledger::read_rows(
+        txn,
+        label,
+        shape.table(side),
+        pk,
+        &names,
+        &refs,
+        own_writes_read,
+    )
+    .await?;
     // Planted bugs: the page doesn't check the keys its read of one side
     // found. See `crate::plant`.
     #[cfg(any(test, feature = "test-util"))]

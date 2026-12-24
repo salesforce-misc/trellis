@@ -55,7 +55,7 @@
 //! reading the token.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::SystemTime;
 
 use tokio_postgres::Transaction;
@@ -192,6 +192,9 @@ async fn resolve_image_feed(
 pub struct TargetMutations {
     targets: HashMap<String, TargetInfo>,
     touched: BTreeMap<String, BTreeMap<String, KeyMutation>>,
+    /// The targets whose own settle step this transaction has finished
+    /// ([`Self::mark_settled`]).
+    settled: HashSet<String>,
     /// Test-only: `Some(has_readers)` treats every target as read (or
     /// unread) without asking the catalog, for unit tests that drive a
     /// writer against a bare database with no Trellis schema in it.
@@ -389,6 +392,19 @@ impl TargetMutations {
                 src_changed,
                 origin_lsn,
             });
+    }
+
+    /// Records that `target`'s own settle step in this transaction is done:
+    /// the transaction writes it no further. A truncate's clear, which runs
+    /// before the step, doesn't count.
+    pub(crate) fn mark_settled(&mut self, target: &str) {
+        self.settled.insert(target.to_string());
+    }
+
+    /// Whether [`Self::mark_settled`] has marked `target`: a read of it now
+    /// sees every write this transaction makes to it.
+    pub(crate) fn settled(&self, target: &str) -> bool {
+        self.settled.contains(target)
     }
 
     /// Turns every recorded key of a target with an applying reader into its

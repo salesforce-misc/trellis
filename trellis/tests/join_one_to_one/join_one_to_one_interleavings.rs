@@ -1,8 +1,9 @@
 //! Two-table 1-1 `JOIN` scenarios with no position of a star (ADR-0021,
 //! epic #1392): each needs a fixture of its own, which `support/star.rs`'s
 //! star doesn't lay out. A chained joined table fed by the target-mutation
-//! seam, a collated text key, and the two tables keyed differently with
-//! columns named like the page's aliases. Each drives the pipeline by hand
+//! seam, a chained `FROM` table that is another 1-1 `JOIN`'s target settled
+//! later in the same page, a collated text key, and the two tables keyed
+//! differently with columns named like the page's aliases. Each drives the pipeline by hand
 //! (`support/drain_driver.rs`) and checks the target against the live join
 //! and `self_check` after every step.
 //!
@@ -17,6 +18,7 @@ use crate::support::drain_driver;
 
 use drain_driver::{Driver, int4};
 use trellis::defs::ValueType;
+use trellis::staging::interleave::PausePoint;
 
 async fn write(d: &Driver, sql: &str) {
     d.user().await.batch_execute(sql).await.expect(sql);
@@ -139,6 +141,67 @@ async fn a_chained_b_side_applies_the_seams_images() {
         .rows("select status::text from transform_definitions order by id")
         .await;
     assert_eq!(status, ["(live)", "(live)"], "after a Re-derive of tb");
+}
+
+/// A `FROM` table that is another 1-1 `JOIN`'s target, `zj`, which settles
+/// after the reader `aj` in a page (1-1 `JOIN`s settle in target order). A
+/// page holding a Re-derive of `aj`'s key 1 (a seam `Recompute` of `zj`'s)
+/// and a source change that rewrites `zj`'s key 1 reads `zj` before the
+/// page writes it, so `aj`'s basis must not count the page's own
+/// transaction as seen: the page's seam row for `zj`'s key 1 then applies
+/// when it drains (#2543).
+#[tokio::test]
+async fn a_rederive_in_the_page_that_writes_its_join_upstream_keeps_the_pages_write() {
+    let mut d = Driver::start(
+        "create table public.asrc (id integer primary key, k integer, x integer); \
+         create table public.csrc (id integer primary key, c integer); \
+         insert into public.csrc values (10, 100), (1, 1000)",
+        &[("id", int4()), ("k", int4()), ("x", int4()), ("c", int4())],
+        &[
+            "TRANSFORM zj FROM public.asrc LEFT JOIN public.csrc ON asrc.k = csrc.id \
+           SELECT asrc.x + COALESCE(csrc.c, 0) AS total",
+        ],
+        &["public.asrc", "public.csrc"],
+    )
+    .await;
+    trellis::defs::install_definition(
+        d.pool(),
+        "TRANSFORM aj FROM public.zj LEFT JOIN public.csrc ON zj.id = csrc.id \
+         SELECT zj.total + COALESCE(csrc.c, 0) AS total",
+        &std::collections::HashMap::from([("total".to_string(), int4())]),
+        "public",
+    )
+    .await
+    .expect("define the join over the 1-1 JOIN target");
+    trellis::intake::harness::settle_builds(d.pool()).await;
+    d.settle().await;
+    const AJ: &str = "select id, total from public.aj order by id";
+    const ORACLE: &str = "select a.id, a.x + coalesce(c.c, 0) + coalesce(c2.c, 0) \
+                          from public.asrc a left join public.csrc c on a.k = c.id \
+                          left join public.csrc c2 on a.id = c2.id order by a.id";
+    step(&mut d, "insert into public.asrc values (1, 10, 5)").await;
+    d.settle().await;
+    assert_eq!(d.rows(AJ).await, d.rows(ORACLE).await, "after the insert");
+
+    d.stage_recomputes("public.zj", &["1"]).await;
+    write(&d, "update public.asrc set x = 7 where id = 1").await;
+    let batch = d.seal().await;
+    let mut page = d
+        .drain_frozen(batch, "page", &[(PausePoint::BeforeJoin1Lock, "public.aj")])
+        .await;
+    page.reached(PausePoint::BeforeJoin1Lock).await;
+    // A later transaction commits while the page is open, so the page's own
+    // id is below its snapshot's `xmax`.
+    write(&d, "begin; select pg_current_xact_id(); commit").await;
+    d.release(&mut page, PausePoint::BeforeJoin1Lock).await;
+    page.finish().await;
+    d.settle().await;
+    assert_eq!(d.rows(AJ).await, d.rows(ORACLE).await, "after the page");
+    assert_eq!(d.rows(AJ).await, ["(1,1107)"]);
+    let status = d
+        .rows("select status::text from transform_definitions order by id")
+        .await;
+    assert_eq!(status, ["(live)", "(live)"]);
 }
 
 /// A text join key with a collation: `K`, the held-key checks and the
