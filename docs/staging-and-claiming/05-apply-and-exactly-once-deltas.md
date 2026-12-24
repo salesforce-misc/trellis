@@ -240,8 +240,9 @@ image; Phase 3 settles each 1-1 target's records in one pass:
    upsert evaluates the fields over each key's image or read row, cast back
    to the source columns' types and collations
    (`staging::one_to_one_render`). The row is a jsonb object of the source
-   columns' `::text` renderings, read back under the same pinned output
-   settings it was written with; a field reading another by alias reads its
+   columns' output-function texts
+   ([text rendering](../type-support.md#text-rendering)), read back under the
+   same pinned output settings it was written with; a field reading another by alias reads its
    substituted expression, a number literal carries the type define inferred
    for it, and a paused field is left out. A value that fails a field (a data
    exception, SQLSTATE class 22) fails the page, which isolation bisects

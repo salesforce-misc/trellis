@@ -148,19 +148,20 @@ captured and the same value read back are rendered alike
 (`trellis/tests/capture/capture_parity.rs` pins one column of each family against a
 golden fixture).
 
-**One renderer.** A capture image renders a column with `format('%s', col)`,
-which calls the type's output function. Every other text read of a row the
-engine makes is an explicit per-column `col::text` (`jsonb_build_object`, never
-a bare `to_jsonb(t.*)`, which spells `timestamp` and `timestamptz` differently).
-For nearly every type `::text` is the output function. The exceptions are
-types with a `pg_cast` row to `text`:
+**One renderer.** A capture image and a live re-read of a row render a column
+with `format('%s', col)`, which calls the type's output function (the re-read
+as a per-column `jsonb_build_object`, never a bare `to_jsonb(t.*)`, which
+spells `timestamp` and `timestamptz` differently). Other reads (a key, a
+comparison) may use `col::text`. For nearly every type `::text` is the output
+function. The exceptions are types with a `pg_cast` row to `text`:
 
 - `boolean`: `boolout` gives `t`/`f`, the cast gives `true`/`false`.
 - `inet` (and `cidr`, which shares the cast function): `inet_out` omits the
   `/32` of a bare host address, `network_show` prints it. `cidr_out` never
   omits the prefix, so `cidr` has one spelling; `inet` has two.
+- `char(n)`: the cast strips the trailing blanks the output function keeps.
 
-Those two types have two spellings of one value, so they are refused as join
+These types have two spellings of one value, so they are refused as join
 and primary keys. They are allowed as `GROUP BY` keys because an aggregate never
 matches a group by its text: it compares typed group columns, and the type's
 input function accepts both spellings

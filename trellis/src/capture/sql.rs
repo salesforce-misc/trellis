@@ -49,7 +49,9 @@
 use std::collections::BTreeSet;
 
 use crate::defs::ddl::{composite_key_escape_sql, null_key_escape_sql};
-use crate::pool::{DETERMINISTIC_TEXT_OUTPUT_GUCS, jsonb_build_object_calls, quote_ident};
+use crate::pool::{
+    DETERMINISTIC_TEXT_OUTPUT_GUCS, jsonb_build_object_calls, quote_ident, value_text_sql,
+};
 use crate::staging::append::{
     NODE_TRUNCATE_SENTINEL_KEY, RING_SIZE, SCHEMA_CHANGED_SENTINEL_KEY, TRUNCATE_SENTINEL_KEY,
 };
@@ -1852,16 +1854,9 @@ fn key_expr(spec: &CaptureSpec, alias: &str) -> String {
     }
 }
 
-/// One column's value as an image carries it: the output function's text,
-/// or `NULL`.
-///
-/// The null test is `num_nulls`, not `IS NULL`. On a composite value `IS
-/// NULL` is also true when every field is null, so `ROW(NULL, NULL)` would be
-/// imaged as `NULL` where its output function prints `(,)`. `num_nulls` asks
-/// only whether the value itself is null, for every type.
+/// One column's value as an image carries it ([`value_text_sql`]).
 fn value_text(alias: &str, column: &str) -> String {
-    let col = format!("{alias}.{}", quote_ident(column));
-    format!("case when num_nulls({col}) = 1 then null else format('%s', {col}) end")
+    value_text_sql(&format!("{alias}.{}", quote_ident(column)))
 }
 
 /// `alias`'s image: a JSON object of every image column's text.

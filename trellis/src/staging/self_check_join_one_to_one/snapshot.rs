@@ -38,7 +38,7 @@ use crate::defs::ddl;
 use crate::defs::join::{self as spec, Position, Side as JoinSide};
 use crate::defs::join_one_to_one::{HiddenTable, read_columns};
 use crate::defs::ledger as schema;
-use crate::pool::{Pool, quote_ident};
+use crate::pool::{Pool, quote_ident, value_text_sql};
 
 use super::super::converge::per_ring_table;
 use super::super::self_check::{SelfCheckError, paused_columns, walk_key};
@@ -383,11 +383,22 @@ pub async fn star_snapshot(
     }
 }
 
-/// The values a ledger's statement selects: its `columns` as text.
+/// The join key columns a statement selects, as text: `::text`, as `J` and
+/// the fan-out markers hold them (a join key's type is text-stable).
 fn texts(alias: &str, columns: &[String]) -> String {
     let values: Vec<String> = columns
         .iter()
         .map(|c| format!("{alias}.{}::text", quote_ident(c)))
+        .collect();
+    format!("array[{}]::text[]", values.join(", "))
+}
+
+/// The copied columns a statement selects, as their output function's text
+/// (`self_check`'s rendering): `::text` strips a `char(n)`'s padding.
+fn values(alias: &str, columns: &[String]) -> String {
+    let values: Vec<String> = columns
+        .iter()
+        .map(|c| value_text_sql(&format!("{alias}.{}", quote_ident(c))))
         .collect();
     format!("array[{}]::text[]", values.join(", "))
 }
@@ -443,7 +454,7 @@ async fn read(
     let field_texts: Vec<String> = audit
         .fields
         .iter()
-        .map(|f| format!("{}::text", quote_ident(&f.name)))
+        .map(|f| value_text_sql(&quote_ident(&f.name)))
         .collect();
     let rows = txn
         .query(
@@ -503,8 +514,8 @@ async fn read(
         .fields
         .iter()
         .map(|f| match &audit.predicate {
-            Some(_) => format!("(case when {passes} then ({})::text end)", f.sql),
-            None => format!("({})::text", f.sql),
+            Some(_) => value_text_sql(&format!("(case when {passes} then ({}) end)", f.sql)),
+            None => value_text_sql(&format!("({})", f.sql)),
         })
         .collect();
     let joined_rows = txn
@@ -625,7 +636,7 @@ async fn entries(
                         (l.{applied} - '0/0'::pg_lsn)::text{join_keys} \
                  from {ledger} l",
                 key_col = quote_ident(schema::KEY_COLUMN),
-                values = texts("l", columns),
+                values = values("l", columns),
                 tomb = quote_ident(schema::TOMBSTONE_COLUMN),
                 applied = quote_ident(schema::APPLIED_LSN_COLUMN),
                 join_keys = join_keys
@@ -671,7 +682,7 @@ async fn applied_view(
         ctes = ring.one_to_one_ctes(&side.ledger),
         applied = side.applied(&ring),
         key = ddl::pk_key_sql_expr(&side.pk, Some("e")),
-        values = texts("e", &columns),
+        values = values("e", &columns),
         unc = ring.uncertain_keys_sql(),
         global = ring.global_sql(),
     );

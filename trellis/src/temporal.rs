@@ -52,7 +52,7 @@ const fn is_bijective_under_text(pg_type: PgType) -> bool {
 /// (`2024-06-15 12:34:56`). A key seeded once through `::text` and once
 /// through `to_jsonb(t.*)` would land as two target rows for one group. So
 /// no engine read uses `to_jsonb(t.*)`: each builds an explicit per-column
-/// `jsonb_build_object('<col>', <col>::text, ...)`
+/// `jsonb_build_object` of each column's output-function text
 /// (`staging::apply::row_as_text_jsonb_sql`), which is why both types are
 /// admitted here.
 pub const fn is_render_consistent(pg_type: PgType) -> bool {

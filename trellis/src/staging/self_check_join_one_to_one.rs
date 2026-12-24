@@ -66,7 +66,7 @@ use crate::defs::join::{self as spec, Position, Side as JoinSide};
 use crate::defs::join_one_to_one::HiddenTable;
 use crate::defs::ledger as schema;
 use crate::defs::model::Definition;
-use crate::pool::{Pool, quote_ident};
+use crate::pool::{Pool, quote_ident, value_text_sql};
 
 use super::ImageColumns;
 use super::one_to_one_ledger::LedgerRef;
@@ -503,13 +503,16 @@ impl Audit<'_> {
         let key = ddl::pk_key_sql_expr(keyset.columns(), None);
         let (expected_ctes, expected) =
             self.expected_target("__win", keyset.columns(), on_collations);
+        // The output function's text, not `::text`, which strips a
+        // `char(n)`'s padding on both sides and so can't see it lost. Each
+        // field is already cast to its target column's type ([`build`]).
         let recomputed_values: Vec<String> = (0..self.fields.len())
-            .map(|i| format!("__f{i}::text"))
+            .map(|i| value_text_sql(&format!("__f{i}")))
             .collect();
         let persisted_values: Vec<String> = self
             .fields
             .iter()
-            .map(|f| format!("{}::text", quote_ident(&f.name)))
+            .map(|f| value_text_sql(&quote_ident(&f.name)))
             .collect();
         let target = ddl::qualified_target_table_ident(&self.def.target_table);
         let persisted = keyset.side(&refs, |cond| {
@@ -580,15 +583,16 @@ impl Audit<'_> {
         let order = keyset.order_by(&refs);
         let key = ddl::pk_key_sql_expr(keyset.columns(), None);
         let ring = side.ring(self.id());
+        // The output function's text, as the target part's values are.
         let expected_values: Vec<String> = side
             .columns
             .iter()
-            .map(|c| format!("{}::text", quote_ident(c)))
+            .map(|c| value_text_sql(&quote_ident(c)))
             .collect();
         let persisted_values: Vec<String> = side
             .columns
             .iter()
-            .map(|c| format!("r.{}::text", quote_ident(c)))
+            .map(|c| value_text_sql(&format!("r.{}", quote_ident(c))))
             .collect();
         let expected = keyset.side(&refs, |cond| {
             format!(

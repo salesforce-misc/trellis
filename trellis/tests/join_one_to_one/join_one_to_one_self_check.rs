@@ -1695,3 +1695,250 @@ async fn a_target_page_decodes_the_pending_images_of_b_once() {
         }
     }
 }
+
+// ------------------------------------------------------------- char(n) text
+
+/// `a` and `b` each with a `char(n)` column the definitions copy. A
+/// `char(n)`'s `::text` strips its trailing blanks; its output function
+/// (`format('%s', …)`, a capture image's rendering) keeps them.
+const PADDED_DDL: &str = "create table public.a (id text primary key, k integer, v char(8)); \
+                          create table public.b (bid bigint primary key, k integer, w char(6)); \
+                          create unique index b_k_unique on public.b (k); \
+                          insert into public.a values ('a1', 1, 'x'), ('a2', 2, 'y'), \
+                                                      ('a3', null, 'z'); \
+                          insert into public.b values (1, 1, 'p'), (2, 2, 'q')";
+
+async fn start_padded() -> Driver {
+    let definitions: Vec<String> = KINDS
+        .iter()
+        .map(|k| {
+            format!(
+                "TRANSFORM {} FROM public.a {} JOIN public.b ON a.k = b.k \
+                 SELECT a.v AS v, b.w AS w",
+                k.name(),
+                k.word()
+            )
+        })
+        .collect();
+    let definitions: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    Driver::start(
+        PADDED_DDL,
+        &[
+            ("id", ValueType::Text),
+            ("k", ValueType::Integer(IntWidth::Int4)),
+            ("v", ValueType::Text),
+        ],
+        &definitions,
+        &["public.a", "public.b"],
+    )
+    .await
+}
+
+/// `sql`'s rows that `expected`'s rows don't have, and the reverse, each
+/// rendered by the output function so a trimmed `char(n)` differs.
+async fn differ(d: &Driver, sql: &str, expected: &str) -> Vec<String> {
+    d.rows(&format!(
+        "((({sql}) except ({expected})) union all (({expected}) except ({sql})))"
+    ))
+    .await
+}
+
+/// The target, `R` and `M` of every kind keep the sources' `char(n)`
+/// padding, compared by the output function's text, and `self_check` finds
+/// nothing.
+async fn assert_padded(d: &Driver, when: &str) {
+    for kind in KINDS {
+        let h = hidden(d, kind).await;
+        let join = match kind {
+            Kind::Left => "left join",
+            Kind::Inner => "join",
+        };
+        assert_eq!(
+            differ(
+                d,
+                &format!(
+                    "select id, format('[%s|%s]', v, w) collate \"C\" from public.{}",
+                    kind.name()
+                ),
+                &format!(
+                    "select a.id, format('[%s|%s]', a.v, b.w) collate \"C\" \
+                     from public.a a {join} public.b b on a.k = b.k"
+                ),
+            )
+            .await,
+            Vec::<String>::new(),
+            "{kind:?} target, {when}"
+        );
+        assert_eq!(
+            differ(
+                d,
+                &format!(
+                    "select __from_key, format('%s', v) collate \"C\" from {} \
+                     where not __tombstone",
+                    h.r
+                ),
+                "select id, format('%s', v) collate \"C\" from public.a",
+            )
+            .await,
+            Vec::<String>::new(),
+            "{kind:?} R, {when}"
+        );
+        assert_eq!(
+            differ(
+                d,
+                &format!(
+                    "select __from_key, format('%s', w) collate \"C\" from {} \
+                     where not __tombstone",
+                    h.m
+                ),
+                "select bid::text, format('%s', w) collate \"C\" from public.b",
+            )
+            .await,
+            Vec::<String>::new(),
+            "{kind:?} M, {when}"
+        );
+    }
+    assert_clean(d, when).await;
+}
+
+/// Every write path of a 1-1 `JOIN` keeps a `char(n)`'s padding in the
+/// target, `R` and `M`: the build, captured writes on either side, a join
+/// key move's fan-out, and a Re-derive of either side (#2533).
+#[tokio::test]
+async fn every_write_path_keeps_a_char_n_columns_padding() {
+    let mut d = start_padded().await;
+    // The sources are padded, so a trimmed copy can't compare equal.
+    assert_eq!(
+        d.rows("select format('[%s]', v) from public.a where id = 'a1'")
+            .await,
+        [r#"("[x       ]")"#]
+    );
+    assert_padded(&d, "after the build").await;
+    step(
+        &mut d,
+        "insert into public.a values ('a4', 2, 'w'); update public.a set v = 'xx' where id = 'a1'; \
+         update public.b set w = 'qq' where bid = 2",
+    )
+    .await;
+    assert_padded(&d, "after captured writes").await;
+    write(
+        &d,
+        "update public.b set k = 3 where bid = 1; update public.a set k = 3 where id = 'a3'",
+    )
+    .await;
+    d.settle().await;
+    assert_padded(&d, "after a join key move").await;
+    d.stage_recomputes("public.a", &["a1", "a2", "a3", "a4"])
+        .await;
+    d.stage_recomputes("public.b", &["1", "2"]).await;
+    d.settle().await;
+    assert_padded(&d, "after a Re-derive of both sides").await;
+}
+
+/// A target, `R` or `M` whose `char(n)` copy lost its padding is a
+/// divergence to both forms of the audit: the paged `self_check` and the
+/// snapshot the generative invariant reads. `::text` trims both sides, so
+/// each read as converged (#2533).
+#[tokio::test]
+async fn a_trimmed_char_n_copy_is_a_divergence() {
+    use trellis::dev::staging::one_to_one_join_snapshot::hidden_snapshot;
+    let d = start_padded().await;
+    assert_clean(&d, "after the build").await;
+    for kind in KINDS {
+        let t = kind.name();
+        let h = hidden(&d, kind).await;
+        let snapshot = || async {
+            hidden_snapshot(d.pool(), &kind.target())
+                .await
+                .expect("a snapshot")
+                .expect("not skipped")
+        };
+        let s = snapshot().await;
+        let row = |s: &trellis::dev::staging::one_to_one_join_snapshot::HiddenSnapshot| {
+            s.rows
+                .iter()
+                .find(|r| r.key == "a1")
+                .expect("a1's row")
+                .values
+                .clone()
+        };
+        let joined = |s: &trellis::dev::staging::one_to_one_join_snapshot::HiddenSnapshot| {
+            s.joined_rows
+                .iter()
+                .find(|r| r.key == "a1")
+                .expect("a1's joined row")
+                .values
+                .clone()
+        };
+        assert_eq!(row(&s), joined(&s), "{kind:?}: the snapshot's a1 agrees");
+
+        // A copy is an unmodified `bpchar` (ADR-0020), which stores the
+        // trimmed text as it is.
+        write(
+            &d,
+            &format!("update public.{t} set v = 'x' where id = 'a1'"),
+        )
+        .await;
+        assert_found(
+            &d,
+            kind,
+            vec![cell("a1", "v", Some("x"), Some("x       "))],
+            "the target's copy trimmed",
+        )
+        .await;
+        let s = snapshot().await;
+        assert_ne!(
+            row(&s),
+            joined(&s),
+            "{kind:?}: the snapshot missed the trimmed target"
+        );
+        write(
+            &d,
+            &format!("update public.{t} set v = 'x       ' where id = 'a1'"),
+        )
+        .await;
+        assert_found(&d, kind, Vec::new(), "the target's copy restored").await;
+
+        let entry = |s: &trellis::dev::staging::one_to_one_join_snapshot::HiddenSnapshot| {
+            s.from_entries
+                .iter()
+                .find(|e| e.key == "a1")
+                .expect("a1's entry")
+                .values
+                .clone()
+        };
+        let applied = |s: &trellis::dev::staging::one_to_one_join_snapshot::HiddenSnapshot| {
+            s.from_applied
+                .rows
+                .iter()
+                .find(|(k, _)| k == "a1")
+                .expect("a1 as applied")
+                .1
+                .clone()
+        };
+        assert_eq!(entry(&s), applied(&s), "{kind:?}: R's a1 agrees");
+        write(
+            &d,
+            &format!("update {} set v = 'x' where __from_key = 'a1'", h.r),
+        )
+        .await;
+        assert_found(
+            &d,
+            kind,
+            vec![cell(
+                "a1",
+                &format!("{}.v", h.r_name),
+                Some("x"),
+                Some("x       "),
+            )],
+            "R's copy trimmed",
+        )
+        .await;
+        let s = snapshot().await;
+        assert_ne!(
+            entry(&s),
+            applied(&s),
+            "{kind:?}: the snapshot missed the trimmed R"
+        );
+    }
+}

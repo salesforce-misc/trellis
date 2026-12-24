@@ -62,6 +62,7 @@ use super::capture_audit::{self, CaptureFault};
 use super::converge;
 use super::error::StagingError;
 use super::holdup::{self, DrainFailure};
+use super::one_to_one_render::ImageColumn;
 use super::page::PendingFence;
 use super::quarantine::{self, HeldKeys};
 use super::self_check_keyset::Keyset;
@@ -235,9 +236,9 @@ pub enum Divergence {
     Cell {
         key: String,
         column: String,
-        /// The value currently persisted in the target table (`::text`).
+        /// The value currently persisted in the target table (its output function's text).
         persisted: Option<String>,
-        /// The value the independent recompute produced (`::text`).
+        /// The value the independent recompute produced (its output function's text).
         recomputed: Option<String>,
     },
     /// The recompute produced this key, but the target has no row for it.
@@ -1100,8 +1101,17 @@ async fn compare_once(
     let mut keyset = Keyset::resolve(&client, pk).await?;
     keyset.set_cursor(scope.after.as_deref())?;
     let columns = image_columns(&client, def, pk).await?;
+    let target_columns = target_columns(&client, def).await?;
     let fence = PendingFence::read(&**client).await?;
-    let sql = page_sql(def, pk, &keyset, &comparable, columns, fence)?;
+    let sql = page_sql(
+        def,
+        pk,
+        &keyset,
+        &comparable,
+        columns,
+        &target_columns,
+        fence,
+    )?;
     let rows = client.query(sql.as_str(), &[&scope.limit]).await?;
 
     let mut recomputed = Page::new();
@@ -1169,6 +1179,7 @@ fn page_sql(
     keyset: &Keyset,
     comparable: &[&FieldDef],
     columns: ImageColumns,
+    target_columns: &[ImageColumn],
     fence: PendingFence,
 ) -> Result<String, SelfCheckError> {
     // The key text is the key's identity, which a divergence is reported by;
@@ -1194,11 +1205,20 @@ fn page_sql(
     let mut inliner = FieldInliner::new(&def.target_table, &def.def.fields);
     for field in comparable {
         let leaf = inliner.render(field)?;
-        recomputed.push(match &member {
-            Some(member) => format!("(case when {member} then ({leaf}) end)::text"),
-            None => format!("({leaf})::text"),
-        });
-        persisted.push(format!("{}::text", quote_ident(&field.name)));
+        // The output function's text, not `::text`, which strips a
+        // `char(n)`'s padding on both sides and so can't see it lost. The
+        // recompute is cast to the target column's type first, as the
+        // upsert's assignment casts it: a `bpchar` expression written to a
+        // `text` column is stored trimmed.
+        let cast = target_columns
+            .iter()
+            .find(|c| c.name == field.name)
+            .map_or_else(String::new, |c| format!("::{}", c.type_sql));
+        recomputed.push(crate::pool::value_text_sql(&match &member {
+            Some(member) => format!("(case when {member} then ({leaf}) end){cast}"),
+            None => format!("({leaf}){cast}"),
+        }));
+        persisted.push(crate::pool::value_text_sql(&quote_ident(&field.name)));
     }
     // The recompute side reads the source as the target has applied it
     // (`super::self_check_ring`): a key with an unapplied change is the row
@@ -1258,6 +1278,14 @@ fn page_sql(
             ring.global_sql()
         ),
     ))
+}
+
+/// `def`'s target's columns, whose types a page casts each recompute to.
+async fn target_columns(
+    client: &tokio_postgres::Client,
+    def: &Definition,
+) -> Result<Vec<ImageColumn>, SelfCheckError> {
+    Ok(super::one_to_one_render::image_columns(client, &def.target_table).await?)
 }
 
 /// The columns a 1-1 page reads of an image of `def`'s source: the ones the
@@ -1345,8 +1373,17 @@ async fn explain_page_with(
     let mut keyset = Keyset::resolve(&client, &pk).await?;
     keyset.set_cursor(after)?;
     let columns = image_columns(&client, &def, &pk).await?;
+    let target_columns = target_columns(&client, &def).await?;
     let fence = PendingFence::read(&**client).await?;
-    let sql = page_sql(&def, &pk, &keyset, &comparable, columns, fence)?;
+    let sql = page_sql(
+        &def,
+        &pk,
+        &keyset,
+        &comparable,
+        columns,
+        &target_columns,
+        fence,
+    )?;
     let txn = client.transaction().await?;
     txn.batch_execute("set local enable_seqscan to off").await?;
     let rows = txn

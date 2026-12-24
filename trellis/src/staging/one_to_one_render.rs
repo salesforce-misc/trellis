@@ -2,8 +2,8 @@
 //! (ADR-0002 "Apply" and "Re-derive"): Postgres evaluates them in the
 //! statement that writes the target row, and Rust computes no values.
 //!
-//! The row is a text-valued jsonb object, a column's value its `::text`
-//! rendering: a staged image (`staging::append`), or the live row the
+//! The row is a text-valued jsonb object, a column's value its output
+//! function's text (`crate::pool::value_text_sql`): a staged image (`staging::append`), or the live row the
 //! Re-derive read renders under the entry lock (`one_to_one_ledger::read_rows`).
 //! [`OneToOneRender::row_sql`] casts each column the fields read back to the
 //! source column's own type, with its own collation, so an expression over the
@@ -48,7 +48,7 @@ pub(crate) struct ImageColumn {
 pub(crate) async fn image_columns(
     client: &impl GenericClient,
     table: &str,
-) -> Result<Vec<ImageColumn>, ApplyError> {
+) -> Result<Vec<ImageColumn>, tokio_postgres::Error> {
     let sql = format!(
         "select a.attname::text, {}, {} \
          from pg_catalog.pg_attribute a \
