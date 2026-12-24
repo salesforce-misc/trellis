@@ -1357,8 +1357,16 @@ pub(crate) async fn pause_readers_of_retyped(
             .or_default()
             .push((table.to_string(), column));
     }
-    for (id, columns) in &by_reader {
-        key_types::record(&*client, *id, columns).await?;
+    if !by_reader.is_empty() {
+        // A definition dropped since this pass read the catalog is skipped:
+        // a row for it would fail the foreign key and lose the pass.
+        let txn = crate::fence::begin(client).await?;
+        let ids: Vec<i64> = by_reader.keys().copied().collect();
+        let present = key_types::lock_present(&txn, &ids).await?;
+        for (id, columns) in by_reader.iter().filter(|(id, _)| present.contains(id)) {
+            key_types::record(&*txn, *id, columns).await?;
+        }
+        txn.commit().await?;
     }
     let mut widened: BTreeMap<i64, Vec<(String, String)>> = BTreeMap::new();
     for (id, column) in widened_keys {
@@ -1374,10 +1382,18 @@ pub(crate) async fn pause_readers_of_retyped(
     restamps.retain(|(id, _)| !pauses.iter().any(|p| p.id == *id));
     if !widened.is_empty() || !restamps.is_empty() {
         let txn = crate::fence::begin(client).await?;
-        for (id, columns) in &widened {
+        let ids: Vec<i64> = widened
+            .keys()
+            .copied()
+            .chain(restamps.iter().map(|(id, _)| *id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let present = key_types::lock_present(&txn, &ids).await?;
+        for (id, columns) in widened.iter().filter(|(id, _)| present.contains(id)) {
             key_types::rerecord(&*txn, *id, columns).await?;
         }
-        for &(id, floor) in &restamps {
+        for &(id, floor) in restamps.iter().filter(|(id, _)| present.contains(id)) {
             crate::defs::floor::store(&*txn, id, floor).await?;
         }
         txn.commit().await?;
@@ -2730,5 +2746,137 @@ mod tests {
             .map(|row| row.get(0))
             .collect();
         assert_eq!(statuses, ["paused", "paused"], "both paused");
+    }
+
+    /// A pass whose catalog still holds a definition a `DROP TRANSFORM` is
+    /// deleting records an unrecorded key column for the others, and nothing
+    /// and no error for the dropped one: its record waits on the drop's row
+    /// lock and, once the drop commits, skips it, where an insert would fail
+    /// `definition_key_types`' foreign key and lose the pass.
+    #[tokio::test]
+    async fn a_pass_racing_a_drop_skips_the_dropped_definition() {
+        use std::collections::HashMap;
+
+        use crate::defs::ast::ValueType;
+
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let config = crate::config::Config::from_dsn(db.dsn().to_string()).expect("config");
+        let pool = crate::pool::Pool::new(&config).expect("pool");
+        let connect = || async {
+            let (client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .batch_execute(&format!(
+                    "set search_path to {}, public",
+                    crate::config::DEFAULT_SCHEMA
+                ))
+                .await
+                .expect("search path");
+            client
+        };
+        let mut pass = connect().await;
+        pass.batch_execute("create table public.s (id bigint primary key, x numeric)")
+            .await
+            .expect("source");
+        let columns: HashMap<String, ValueType> = ["id", "x"]
+            .iter()
+            .map(|name| (name.to_string(), ValueType::Numeric))
+            .collect();
+        let mut ids = Vec::new();
+        for text in [
+            "TRANSFORM kept FROM public.s SELECT x AS v",
+            "TRANSFORM dropped FROM public.s SELECT x AS v",
+        ] {
+            let def = crate::defs::catalog::create_definition(&pool, text, &columns)
+                .await
+                .expect(text);
+            ids.push(def.id);
+        }
+        let (kept, dropped) = (ids[0], ids[1]);
+        // Both live with their key column unrecorded: the pass records it.
+        pass.batch_execute(
+            "update transform_definitions set status = 'live'; \
+             delete from definition_key_types",
+        )
+        .await
+        .expect("live, unrecorded");
+        let catalog = crate::capture::columns::load_catalog(&pass)
+            .await
+            .expect("catalog");
+        let drift = Fingerprints::read(&pass, crate::config::DEFAULT_SCHEMA, &catalog)
+            .await
+            .expect("fingerprints");
+
+        let mut dropper = connect().await;
+        let drop = crate::fence::begin(&mut dropper).await.expect("txn");
+        drop.execute(
+            "delete from transform_definitions where id = $1",
+            &[&dropped],
+        )
+        .await
+        .expect("drop");
+        let drop_pid: i32 = drop
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let pass_pid: i32 = pass
+            .query_one("select pg_backend_pid()", &[])
+            .await
+            .expect("pid")
+            .get(0);
+        let checking = tokio::spawn(async move {
+            let paused = pause_readers_of_retyped(
+                &mut pass,
+                crate::config::DEFAULT_SCHEMA,
+                &crate::defs::floor::Floors::of_this_binary(),
+                "race-drop",
+                &catalog,
+                &drift,
+                "public.s",
+            )
+            .await;
+            (pass, paused)
+        });
+        // Wait for the pass to queue behind the drop's row: a lock state,
+        // which it reaches once, not a convergence.
+        let watcher = connect().await;
+        loop {
+            let blocked: bool = watcher
+                .query_one(
+                    "select $2 = any(pg_blocking_pids($1))",
+                    &[&pass_pid, &drop_pid],
+                )
+                .await
+                .expect("blocking pids")
+                .get(0);
+            if blocked {
+                break;
+            }
+            assert!(
+                !checking.is_finished(),
+                "the pass finished without queuing behind the drop"
+            );
+            tokio::task::yield_now().await;
+        }
+        drop.commit().await.expect("commit the drop");
+        let (pass, paused) = checking.await.expect("pass task");
+        assert!(!paused.expect("the pass survives the drop"));
+        let recorded: Vec<i64> = pass
+            .query(
+                "select transform_id from definition_key_types where column_name = 'id'",
+                &[],
+            )
+            .await
+            .expect("recorded")
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(recorded, [kept]);
     }
 }

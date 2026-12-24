@@ -457,6 +457,33 @@ pub(crate) fn retyped_error(
     )
 }
 
+/// Locks the rows of those of definitions `ids` that still exist `FOR KEY
+/// SHARE`, in id order in one statement, and returns them. A `DROP
+/// TRANSFORM` deleting one waits for the caller's transaction; one already
+/// deleted is absent from the result, so the caller records nothing for it
+/// (its rows reference the definition, and a write for a dropped one fails
+/// the foreign key). Taken in one sorted statement, as every taker of
+/// several rows takes them (ADR-0028 I5), so it waits behind a `FOR UPDATE`
+/// holder (a pause, a drop) without forming a cycle with it.
+pub(crate) async fn lock_present(
+    txn: &tokio_postgres::Transaction<'_>,
+    ids: &[i64],
+) -> Result<Vec<i64>, tokio_postgres::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(txn
+        .query(
+            "select id from transform_definitions where id = any($1) order by id \
+             for key share",
+            &[&ids],
+        )
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect())
+}
+
 /// Records, for definition `id`, the live type of each `(table, column)` in
 /// `columns` that has none recorded yet (`definition_key_types`), by OID and
 /// name, and the OID of each such type that isn't builtin beside its name
@@ -718,6 +745,76 @@ pub(crate) async fn record_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass that read the catalog before a `DROP TRANSFORM` committed
+    /// records nothing for the dropped definition, and no error: without
+    /// `lock_present`, the insert fails `definition_key_types`' foreign key.
+    #[tokio::test]
+    async fn a_dropped_definition_is_skipped_not_recorded_against() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let config = crate::config::Config::from_dsn(db.dsn().to_string()).expect("config");
+        let pool = crate::pool::Pool::new(&config).expect("pool");
+        let (mut client, connection) = tokio_postgres::connect(db.dsn(), tokio_postgres::NoTls)
+            .await
+            .expect("connect");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .batch_execute(&format!(
+                "set search_path to {}, public; \
+                 create table public.s (id bigint primary key, x numeric)",
+                crate::config::DEFAULT_SCHEMA
+            ))
+            .await
+            .expect("source");
+        let columns: std::collections::HashMap<String, crate::defs::ValueType> = ["id", "x"]
+            .iter()
+            .map(|name| (name.to_string(), crate::defs::ValueType::Numeric))
+            .collect();
+        let kept = crate::defs::catalog::create_definition(
+            &pool,
+            "TRANSFORM kept FROM public.s SELECT x AS v",
+            &columns,
+        )
+        .await
+        .expect("kept")
+        .id;
+        let dropped = crate::defs::catalog::create_definition(
+            &pool,
+            "TRANSFORM dropped FROM public.s SELECT x AS v",
+            &columns,
+        )
+        .await
+        .expect("dropped")
+        .id;
+        // The drop commits after the pass chose both ids.
+        client
+            .execute(
+                "delete from transform_definitions where id = $1",
+                &[&dropped],
+            )
+            .await
+            .expect("drop");
+        let txn = crate::fence::begin(&mut client).await.expect("txn");
+        let present = lock_present(&txn, &[kept, dropped]).await.expect("lock");
+        assert_eq!(present, vec![kept]);
+        let cols = [("public.s".to_string(), "x".to_string())];
+        for id in present {
+            rerecord(&*txn, id, &cols).await.expect("record");
+        }
+        txn.commit().await.expect("commit");
+        let recorded: i64 = client
+            .query_one(
+                "select count(*) from definition_key_types where column_name = 'x'",
+                &[],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(recorded, 1);
+    }
 
     /// A type by its qualified name, with an OID made up from it: distinct
     /// names, distinct OIDs, as in a catalog with no rename.
