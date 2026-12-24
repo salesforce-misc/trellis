@@ -9,6 +9,8 @@
 //! (`+7200s`) and `FAKETIME_NO_CACHE` makes every process re-read it on each
 //! call, so the backends already running see the step at once.
 //!
+//! Shared-memory mode is off (`FAKETIME_DISABLE_SHM`): see [`FakeClock::apply`].
+//!
 //! The library is optional on a developer's box. `docs/generative-test-suite.md`
 //! ("Wall-clock steps") says how to install it and how to skip these tests;
 //! [`require`] is what a test calls to find it, or to skip loudly.
@@ -154,7 +156,15 @@ impl FakeClock {
             .env("LD_PRELOAD", preload)
             .env("FAKETIME_TIMESTAMP_FILE", &self.file)
             .env("FAKETIME_NO_CACHE", "1")
-            .env("FAKETIME_DONT_FAKE_MONOTONIC", "1");
+            .env("FAKETIME_DONT_FAKE_MONOTONIC", "1")
+            // The library's shared tick counter is for modes this clock does
+            // not use. Left on, every preloaded process creates a named
+            // semaphore and segment in `/dev/shm` named for its pid, and a
+            // killed server leaks them. A later process that gets the same
+            // pid, and inherits a stale name (a version-manager shim that
+            // execs the real server does), deadlocks in the library's init
+            // before the server writes a log line.
+            .env("FAKETIME_DISABLE_SHM", "1");
     }
 }
 
@@ -171,6 +181,52 @@ mod tests {
             },
             &|path| files.iter().any(|f| Path::new(f) == path),
         )
+    }
+
+    /// A process on the clock must leave no `faketime_*` object in
+    /// `/dev/shm`: they leak when the process is killed, and a later process
+    /// that inherits a stale name deadlocks in the library's init (#2546).
+    #[test]
+    fn a_preloaded_process_leaves_nothing_in_dev_shm() {
+        let Some(lib) = require("a_preloaded_process_leaves_nothing_in_dev_shm") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("faketime-shm-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create the dir");
+        let clock = FakeClock::new(lib, &dir);
+        // A process that has read the clock and is then killed, as a server
+        // is on an immediate stop or a teardown, cannot clean up after itself.
+        let mut command = Command::new("python3");
+        command
+            .args([
+                "-c",
+                "import time; time.time(); print('up', flush=True); time.sleep(60)",
+            ])
+            .stdout(std::process::Stdio::piped());
+        clock.apply(&mut command);
+        // A name leaked before this test (by an earlier run on the shared
+        // `/dev/shm`) is not this process's doing; pids wrap.
+        let spawned = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let mut child = command.spawn().expect("spawn python3");
+        let pid = child.id();
+        let mut up = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().expect("stdout")),
+            &mut up,
+        )
+        .expect("wait for the process to read the clock");
+        child.kill().expect("kill");
+        child.wait().expect("wait");
+        for object in [
+            format!("/dev/shm/faketime_shm_{pid}"),
+            format!("/dev/shm/sem.faketime_sem_{pid}"),
+        ] {
+            let created_now = fs::metadata(&object)
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| modified >= spawned);
+            assert!(!created_now, "{object} leaked");
+        }
+        fs::remove_dir_all(&dir).expect("remove the dir");
     }
 
     #[test]
