@@ -319,6 +319,85 @@ pub async fn lock_column_pauses(
     }
 }
 
+/// How a transaction takes the version-fence gate ([`gate_version_fences`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FenceGate {
+    /// A reader of the fence, before it takes the row `for share`: a page, a
+    /// build chunk, a sweep batch, a fan-out chunk.
+    Shared,
+    /// A bump, before its upsert (`staging::build::bump_version_fences`).
+    Exclusive,
+}
+
+/// The gate's key over the SQL text expression `table`: the instance's
+/// `source_table_versions` oid, so instances sharing a database share no
+/// gate, and the table name's hash ([`fence_gate_hash_sql`]). Two names
+/// whose hashes collide share a gate, which costs only waiting.
+fn fence_gate_key_sql(table: &str) -> String {
+    format!(
+        "'source_table_versions'::regclass::oid::int4, {}",
+        fence_gate_hash_sql(table)
+    )
+}
+
+/// The varying half of [`fence_gate_key_sql`], which the gates are also
+/// sorted by.
+fn fence_gate_hash_sql(table: &str) -> String {
+    format!("hashtext({table})")
+}
+
+fn fence_gate_function(mode: FenceGate) -> &'static str {
+    match mode {
+        FenceGate::Shared => "pg_advisory_xact_lock_shared",
+        FenceGate::Exclusive => "pg_advisory_xact_lock",
+    }
+}
+
+/// Takes the version-fence gate of each of `tables` in `mode`, in one
+/// statement, in key order. Every reader takes its gates before its fence
+/// rows and every bump before its upsert, and each holds them to its
+/// commit. Key order, not the rows' table-name order: two names whose
+/// hashes collide share a gate, and in name order a table sorting between
+/// them would put the shared gate both before and after its own, a cycle.
+///
+/// A share locker of a row that only share lockers hold never queues, so
+/// readers that overlap without a gap would starve a bump queued on the row
+/// for ever. The lock manager queues a shared request behind a waiting
+/// exclusive one, so with the gate in front a bump waits only for the
+/// readers present when it arrives, and a later reader waits for the bump
+/// and then misses the fence.
+pub(crate) async fn gate_version_fences(
+    txn: &impl tokio_postgres::GenericClient,
+    tables: &[&str],
+    mode: FenceGate,
+) -> Result<(), tokio_postgres::Error> {
+    // The subquery's `order by` keeps the planner from pulling it up, so
+    // the locks are taken in its order. A tie is one gate, taken again.
+    let sql = format!(
+        "select {}({}) from (select t from unnest($1::text[]) t order by {}) s",
+        fence_gate_function(mode),
+        fence_gate_key_sql("s.t"),
+        fence_gate_hash_sql("t"),
+    );
+    txn.execute(&sql, &[&tables]).await?;
+    Ok(())
+}
+
+/// Takes the version-fence gate of definition `id`'s source, shared
+/// ([`gate_version_fences`]).
+pub(crate) async fn gate_definition_version_fence(
+    txn: &impl tokio_postgres::GenericClient,
+    id: i64,
+) -> Result<(), tokio_postgres::Error> {
+    let sql = format!(
+        "select {}({}) from transform_definitions d where d.id = $1",
+        fence_gate_function(FenceGate::Shared),
+        fence_gate_key_sql("d.source_table"),
+    );
+    txn.execute(&sql, &[&id]).await?;
+    Ok(())
+}
+
 /// The SQLSTATE a [`fence_call_txn`] that refuses aborts its transaction
 /// with. Nothing outside Trellis sees it: the call returns the refusal itself
 /// ([`CallRefused`]).
@@ -1109,10 +1188,10 @@ mod tests {
         assert_eq!(column_pause_lock_key("a").0, COLUMN_PAUSE_LOCK_CLASS);
     }
 
-    /// One function takes the column-pause lock, so a new
-    /// call site can't skip the order or the timeout handling. Any
-    /// `pg_advisory_xact_lock` in `src` outside that function's file fails
-    /// this, except the test-only gates (`staging::interleave` and a gate
+    /// One function takes the column-pause lock, and one the version-fence
+    /// gate, so a new call site can't skip the order or the timeout
+    /// handling. Any `pg_advisory_xact_lock` in `src` outside their file
+    /// fails this, except the test-only gates (`staging::interleave` and a gate
     /// function in `client.rs`'s tests), which hold a lock key of the test's
     /// choosing and never the pause lock's.
     #[test]
@@ -1146,7 +1225,7 @@ mod tests {
             .collect();
         assert!(
             offenders.is_empty(),
-            "take the column-pause lock through locks::lock_column_pauses: {offenders:?}"
+            "take the column-pause lock and the version-fence gate through their locks.rs helpers: {offenders:?}"
         );
     }
 
@@ -1163,6 +1242,127 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("timeout"), "{message}");
+    }
+
+    /// A chunk's gate (by definition id) is the gate a bump of its source
+    /// takes, and no other table's.
+    #[tokio::test]
+    async fn a_definitions_fence_gate_is_its_sources() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let mut holder = db.pool.get().await.expect("connect");
+        let mut bumper = db.pool.get().await.expect("connect");
+        holder
+            .batch_execute(
+                "insert into source_table_versions (source_table, version) \
+                 values ('public.s', 1), ('public.u', 1); \
+                 insert into transform_definitions \
+                 (target_table, source_table, source_version, definition_text, status) \
+                 values ('public.t', 'public.s', 1, 'TRANSFORM t FROM s SELECT a AS a', 'live')",
+            )
+            .await
+            .expect("seed");
+        let id: i64 = holder
+            .query_one(
+                "select id from transform_definitions where target_table = 'public.t'",
+                &[],
+            )
+            .await
+            .expect("id")
+            .get(0);
+        let hold = holder.transaction().await.expect("begin");
+        gate_definition_version_fence(&*hold, id)
+            .await
+            .expect("share the gate");
+        let bump = bumper.transaction().await.expect("begin");
+        bump.batch_execute("set local lock_timeout = '100ms'")
+            .await
+            .expect("narrow");
+        gate_version_fences(&*bump, &["public.u"], FenceGate::Exclusive)
+            .await
+            .expect("another table's gate is free");
+        let err = gate_version_fences(&*bump, &["public.s"], FenceGate::Exclusive)
+            .await
+            .expect_err("the source's gate is held");
+        assert!(is_lock_not_available(&err), "{err:?}");
+    }
+
+    /// Two names whose hashes collide share a gate, which costs only
+    /// waiting. Names `a < b < c` with `a`'s and `c`'s gate shared: a bump
+    /// of `b` and `c` queues on `b`'s gate behind a reader, and a reader of
+    /// `a` and `b` arrives behind it. In name order the bump would take
+    /// `b`'s gate and then wait on `c`'s, which the reader holds as `a`'s
+    /// while it waits on `b`'s: a deadlock (`40P01`). In key order both
+    /// finish once the first reader commits.
+    #[tokio::test]
+    async fn colliding_gates_cost_only_waiting() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let raw = db.pool.get().await.expect("connect");
+        let row = raw
+            .query_one(
+                "select min(n collate \"C\"), max(n collate \"C\") \
+                 from (select 'f' || i as n from generate_series(1, 300000) i) s \
+                 group by hashtext(n) having count(*) = 2 limit 1",
+                &[],
+            )
+            .await
+            .expect("find two names whose hashes collide");
+        let (a, c): (String, String) = (row.get(0), row.get(1));
+        let b = format!("{a}0");
+        assert!(a.as_str() < b.as_str() && b.as_str() < c.as_str());
+        let distinct: bool = raw
+            .query_one("select hashtext($1) <> hashtext($2)", &[&a, &b])
+            .await
+            .expect("hash")
+            .get(0);
+        assert!(distinct, "{b} has a gate of its own");
+
+        let blocked = async |pid: i32| {
+            for _ in 0..500 {
+                let blockers: Vec<i32> = raw
+                    .query_one("select pg_blocking_pids($1)", &[&pid])
+                    .await
+                    .expect("read pg_blocking_pids")
+                    .get(0);
+                if !blockers.is_empty() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("session {pid} never queued on a gate");
+        };
+        let session = async |tables: Vec<String>, mode: FenceGate| {
+            let mut client = db.pool.get().await.expect("connect");
+            let pid: i32 = client
+                .query_one("select pg_backend_pid()", &[])
+                .await
+                .expect("pid")
+                .get(0);
+            let task = tokio::spawn(async move {
+                let txn = client.transaction().await?;
+                let names: Vec<&str> = tables.iter().map(String::as_str).collect();
+                gate_version_fences(&*txn, &names, mode).await?;
+                txn.commit().await
+            });
+            (pid, task)
+        };
+
+        let mut holder = db.pool.get().await.expect("connect");
+        let hold = holder.transaction().await.expect("begin");
+        gate_version_fences(&*hold, &[b.as_str()], FenceGate::Shared)
+            .await
+            .expect("share b's gate");
+        let (bump_pid, bump) = session(vec![b.clone(), c.clone()], FenceGate::Exclusive).await;
+        blocked(bump_pid).await;
+        let (read_pid, read) = session(vec![a.clone(), b.clone()], FenceGate::Shared).await;
+        blocked(read_pid).await;
+        hold.commit().await.expect("let the bump go");
+
+        let bumped = bump.await.expect("join the bump");
+        let read = read.await.expect("join the reader");
+        assert!(bumped.is_ok(), "the bump: {bumped:?}");
+        assert!(read.is_ok(), "the reader: {read:?}");
     }
 
     /// A real `55P03`, from a `NOWAIT` lock another session holds.

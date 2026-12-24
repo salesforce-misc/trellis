@@ -999,8 +999,8 @@ async fn capture_release(
 /// change's `lsn` is below the newer one's), the build's chunk for the key
 /// may have run already, and no catch-up follows. The bump waits for every
 /// page holding the fence `for share` (Phase 3 holds it to its commit), and
-/// a page that reaches the fence after the commit misses it and computes
-/// again, with the field.
+/// a page that reaches the fence after the bump waits for its commit, misses
+/// it and computes again, with the field.
 ///
 /// Callers bump it as their transaction's first lock, as `ALTER TRANSFORM`
 /// does. A page takes the fence before any other lock, so a
@@ -1022,6 +1022,12 @@ pub(crate) async fn bump_version_fence(
 /// The order is byte order, Rust's `str` order, so `collate "C"`: the upsert
 /// takes each row's lock as it reaches it, in the order the sort hands them
 /// over.
+///
+/// The fences' gates go first, exclusive ([`crate::locks::gate_version_fences`]):
+/// a queued row lock never makes a later `for share` wait, so overlapping
+/// pages would starve the upsert. Behind the gate it waits only for the
+/// holders present when it arrives, and every later page waits for its
+/// commit.
 pub(crate) async fn bump_version_fences(
     txn: &impl GenericClient,
     tables: &[impl AsRef<str>],
@@ -1030,6 +1036,7 @@ pub(crate) async fn bump_version_fences(
     // An upsert can't touch one row twice.
     tables.sort_unstable();
     tables.dedup();
+    crate::locks::gate_version_fences(txn, &tables, crate::locks::FenceGate::Exclusive).await?;
     Ok(txn
         .query(
             "insert into source_table_versions (source_table, version) \
@@ -1604,6 +1611,7 @@ async fn hold_plan_epoch(
     epoch: Option<i64>,
 ) -> Result<bool, tokio_postgres::Error> {
     claim.arm(txn).await?;
+    crate::locks::gate_definition_version_fence(txn, id).await?;
     let held: Option<i64> = txn
         .query_opt(
             "select v.version from transform_definitions d \

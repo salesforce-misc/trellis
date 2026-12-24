@@ -2246,10 +2246,10 @@ mod tests {
     /// first, behind a define that held the first and wanted the second,
     /// closed a cycle (`40P01`, returned to the `DEFINE`).
     ///
-    /// The interleaving is forced: a blocker holds the first fence, the
+    /// The interleaving is forced: a blocker bumps the first fence, the
     /// define bumps every fence in one statement and queues behind it, and the
-    /// page queues behind the define. A page that took any fence before the
-    /// first one holds it when the blocker lets the define go. The fences
+    /// page queues behind the define. A page that took any fence's gate before
+    /// the first one holds it when the blocker lets the define go. The fences
     /// are many, and the scenario runs a few rounds, so a page taking them
     /// in any other order holds one in some round. Their names mix case, so
     /// a statement that sorts them by the database's collation rather than
@@ -2323,11 +2323,7 @@ mod tests {
 
             let (mut blocker, _) = connect().await;
             let blocking = crate::fence::begin(&mut blocker).await.expect("begin");
-            blocking
-                .execute(
-                    "select 1 from source_table_versions where source_table = $1 for update",
-                    &[&tables[0]],
-                )
+            super::super::build::bump_version_fences(&*blocking, &tables[..1])
                 .await
                 .expect("hold the first fence");
 
@@ -2365,23 +2361,26 @@ mod tests {
             );
         }
 
-        // The other way round: the define bumps in the page's order too. A
-        // blocker shares the first fence, so the define queues on it holding
-        // nothing, and the page shares every fence beside the blocker. A
-        // define that bumped any other fence first would hold it while the
-        // page queued on it, and wait on the page's share of the first
-        // once the blocker let it go.
-        let held: BTreeMap<String, Option<i64>> =
-            tables.iter().map(|t| (t.clone(), Some(4))).collect();
+        // The other way round: a page sharing the first fence holds the
+        // define, which queues on the first gate holding nothing, and a page
+        // that arrives after the define queues behind it at that gate
+        // rather than sharing beside the first page, then misses the fence.
+        // The last round's blocker and define left the first fence at 5 and
+        // the define alone the rest at 4: the page reads them current, so a
+        // miss can only come from waiting out the define.
+        let held: BTreeMap<String, Option<i64>> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), Some(if i == 0 { 5 } else { 4 })))
+            .collect();
         let (mut blocker, _) = connect().await;
         let blocking = crate::fence::begin(&mut blocker).await.expect("begin");
-        blocking
-            .execute(
-                "select 1 from source_table_versions where source_table = $1 for share",
-                &[&tables[0]],
-            )
-            .await
-            .expect("share the first fence");
+        let first: BTreeMap<String, Option<i64>> = [(tables[0].clone(), Some(5))].into();
+        assert_eq!(
+            fence_miss(&*blocking, &first).await.expect("share"),
+            None,
+            "the blocker shares the first fence"
+        );
         let (mut definer, define_pid) = connect().await;
         let defining = tokio::spawn({
             let tables = tables.clone();
@@ -2435,9 +2434,174 @@ mod tests {
             .unwrap_or_else(|err| panic!("the define failed: {err:?}"));
         let paged = paging.await.expect("join");
         assert!(
-            paged.is_ok(),
-            "the page holds its fences beside the blocker, got {paged:?}"
+            matches!(paged, Err(ApplyError::VersionFenceMiss { .. })),
+            "the page waits out the define and misses its fence, got {paged:?}"
         );
+    }
+
+    /// A bump is not starved by pages that overlap on its fence. Pages that
+    /// share the fence in a relay keep it share-locked without a gap; a share
+    /// locker of a row only share lockers hold never queues, so without the
+    /// fence's gate each page arriving behind a queued bump shares beside the
+    /// last and the bump waits for ever (a `DROP TRANSFORM` ran out its 30 s
+    /// deadline this way). With the gate, the pages arriving after the bump
+    /// queue behind it, the bump commits once the page present at its start
+    /// does, and each later page misses the fence.
+    #[tokio::test]
+    async fn a_bump_is_not_starved_by_overlapping_pages() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let connect = async || {
+            let (client, connection) = tokio_postgres::connect(db.dsn(), NoTls)
+                .await
+                .expect("connect");
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .batch_execute(&format!(
+                    "set search_path to {}, public",
+                    crate::config::DEFAULT_SCHEMA
+                ))
+                .await
+                .expect("set search_path");
+            let pid: i32 = client
+                .query_one("select pg_backend_pid()", &[])
+                .await
+                .expect("read pid")
+                .get(0);
+            (client, pid)
+        };
+        let (raw, _) = connect().await;
+        let table = "public.relay".to_string();
+        raw.execute(
+            "insert into source_table_versions (source_table, version) values ($1, 1)",
+            &[&table],
+        )
+        .await
+        .expect("seed the fence");
+        let read: BTreeMap<String, Option<i64>> = [(table.clone(), Some(1))].into();
+        let blocked_by = async |pid: i32| -> Vec<i32> {
+            raw.query_one("select pg_blocking_pids($1)", &[&pid])
+                .await
+                .expect("read pg_blocking_pids")
+                .get(0)
+        };
+
+        // A page: shares the fence, reports what it found, and commits when
+        // released.
+        type Page = (
+            i32,
+            tokio::sync::oneshot::Receiver<Option<String>>,
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<()>,
+        );
+        let page = async || -> Page {
+            let (mut client, pid) = connect().await;
+            let (found, found_rx) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let read = read.clone();
+            let task = tokio::spawn(async move {
+                let txn = crate::fence::begin(&mut client).await.expect("begin");
+                let miss = fence_miss(&*txn, &read).await.expect("share the fence");
+                let _ = found.send(miss);
+                let _ = released.await;
+                txn.commit().await.expect("commit the page");
+            });
+            (pid, found_rx, release, task)
+        };
+        // Bounded: a page has shared the fence, or queues on a lock.
+        let parked = async |pid: i32, found: &mut tokio::sync::oneshot::Receiver<_>| {
+            for _ in 0..500 {
+                if !blocked_by(pid).await.is_empty() {
+                    return None;
+                }
+                if let Ok(miss) = found.try_recv() {
+                    return Some(miss);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("page {pid} neither shared the fence nor queued");
+        };
+
+        let (first_pid, mut first_found, first_release, first_task) = page().await;
+        assert_eq!(
+            parked(first_pid, &mut first_found).await,
+            Some(None),
+            "the first page shares the fence"
+        );
+
+        let (mut bumper, bump_pid) = connect().await;
+        let mut bumping = tokio::spawn(async move {
+            let txn = crate::fence::begin(&mut bumper).await.expect("begin");
+            let bumped = super::super::build::bump_version_fences(&*txn, &["public.relay"])
+                .await
+                .expect("bump");
+            txn.commit().await.expect("commit the bump");
+            bumped
+        });
+        for _ in 0..500 {
+            if blocked_by(bump_pid).await == vec![first_pid] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            blocked_by(bump_pid).await,
+            vec![first_pid],
+            "the bump queues behind the first page"
+        );
+
+        // The relay: two more pages arrive while the first holds the fence.
+        let mut later = Vec::new();
+        for _ in 0..2 {
+            let (pid, mut found, release, task) = page().await;
+            let shared = parked(pid, &mut found).await;
+            later.push((pid, shared, found, release, task));
+        }
+
+        first_release.send(()).expect("release the first page");
+        first_task.await.expect("join the first page");
+        let bumped = tokio::time::timeout(Duration::from_secs(10), &mut bumping).await;
+        let blockers = blocked_by(bump_pid).await;
+        let shared_beside: Vec<i32> = later
+            .iter()
+            .filter(|(_, shared, ..)| shared.is_some())
+            .map(|(pid, ..)| *pid)
+            .collect();
+        // Free everyone before asserting, so a failure doesn't hang the test.
+        let mut later_found = Vec::new();
+        for (pid, shared, mut found, release, task) in later {
+            let _ = release.send(());
+            let miss = match shared {
+                Some(miss) => miss,
+                None => (&mut found).await.expect("page reports"),
+            };
+            task.await.expect("join a later page");
+            later_found.push((pid, miss));
+        }
+        let bumped = match bumped {
+            Ok(joined) => joined.expect("join the bump"),
+            Err(_) => {
+                let _ = bumping.await;
+                panic!(
+                    "the bump starved: still blocked by {blockers:?} after the page \
+                     present at its start committed; pages sharing beside it: {shared_beside:?}"
+                );
+            }
+        };
+        assert_eq!(bumped.get("public.relay"), Some(&2));
+        assert!(
+            shared_beside.is_empty(),
+            "pages arriving behind the bump queue behind it: {shared_beside:?}"
+        );
+        for (pid, miss) in later_found {
+            assert_eq!(
+                miss.as_deref(),
+                Some("public.relay"),
+                "page {pid} waits out the bump and misses its fence"
+            );
+        }
     }
 }
 
@@ -4301,12 +4465,16 @@ async fn hold_version_fences(
 /// `None` for no fence) `for share` in one statement, in table-name order,
 /// and returns the first, in that order, whose version is no longer the one
 /// read. The order is byte order, Rust's `str` order, so `collate "C"`, the
-/// order `super::build::bump_version_fences` bumps them in.
+/// order `super::build::bump_version_fences` bumps them in. Their gates go
+/// first, shared ([`crate::locks::gate_version_fences`]), so a bump queued
+/// on one is not starved by readers that overlap.
 pub(crate) async fn fence_miss<'a>(
     txn: &impl GenericClient,
     versions: impl IntoIterator<Item = (&'a String, &'a Option<i64>)> + Clone,
 ) -> Result<Option<String>, tokio_postgres::Error> {
     let tables: Vec<&String> = versions.clone().into_iter().map(|(t, _)| t).collect();
+    let names: Vec<&str> = tables.iter().map(|t| t.as_str()).collect();
+    crate::locks::gate_version_fences(txn, &names, crate::locks::FenceGate::Shared).await?;
     let current: HashMap<String, i64> = txn
         .query(
             "select source_table, version from source_table_versions \

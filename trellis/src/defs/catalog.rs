@@ -2254,18 +2254,10 @@ pub async fn alter_transform(
     // the drain itself, which row-locks the target; taking the definition
     // row first deadlocks against a drain queued on a transaction that
     // wants that row, such as a build's completion. A drain that already
-    // holds the row finishes first, and one that arrives later waits for
-    // this commit and then misses the fence. A refusal below rolls the bump
-    // back with everything else.
-    txn.query_one(
-        "insert into source_table_versions (source_table, version) \
-         values ($1, 1) \
-         on conflict (source_table) \
-         do update set version = source_table_versions.version + 1 \
-         returning version",
-        &[&current.source_table],
-    )
-    .await?;
+    // holds the row finishes first, and one that arrives later waits at the
+    // fence's gate for this commit and then misses the fence. A refusal
+    // below rolls the bump back with everything else.
+    crate::staging::build::bump_version_fence(&*txn, &current.source_table).await?;
 
     // The column-pause lock, exclusive, after the fence and before the
     // definition row: an edit that builds a field can pause it at birth

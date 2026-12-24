@@ -459,8 +459,9 @@ The design:
   definition change is one transaction scoped to the edited table: bump its
   version, write the new definitions, stage its affected keys, commit, notify.
 - **The fence:** Phase 3 asserts every table it *evaluated* is still at the version
-  it loaded — `FOR SHARE` on that table's meta row, which serializes against the
-  definition change's `FOR UPDATE`. Mismatch → roll back, reload, recompute. No
+  it loaded — `FOR SHARE` on that table's meta row behind the table's gate, which
+  serializes against the definition change's bump
+  ([lock order](#lock-ordering-because-parallel-workers-will-overlap)). Mismatch → roll back, reload, recompute. No
   worker can commit values computed under a superseded definition, and an edit to
   one table never fences batches working on other tables.
 - **A table's meta row is kept for life.** Nothing deletes it, so a re-define
@@ -507,7 +508,7 @@ rest (or an upsert that does both).
 | Class | Mode | Sort key | Taken by |
 |---|---|---|---|
 | Handover lock (advisory) | shared | — | Every write transaction of a background process or a state-changing call, first (`fence`); and every handover pass; only a claim (an explicit `migrate`, or a background process's claim) takes it exclusive, holding nothing else |
-| Version fence (`source_table_versions`) | `FOR SHARE`; bumped by an upsert | table name, byte order (`collate "C"`) | `FOR SHARE`: a page, a build chunk, a sweep batch, a fan-out chunk, first. Bumped: a define, an edit, a drop, a resume, a pause, a release, a restore |
+| Version fence (`source_table_versions`), each table's gate (advisory) before its row | gate shared, row `FOR SHARE`; bumped: gate exclusive, row upserted | gates: key; rows: table name, byte order (`collate "C"`) | `FOR SHARE`: a page, a build chunk, a sweep batch, a fan-out chunk, first. Bumped: a define, an edit, a drop, a resume, a pause, a release, a restore. A share locker never queues behind a waiting row lock, so overlapping readers would starve a bump; behind the gate, readers that arrive after a bump wait for it (`locks::gate_version_fences`) |
 | Column-pause lock (advisory) | shared or exclusive | — | A reader or writer of pause state (`locks::lock_column_pauses`) |
 | Fuse gate (`transform_fuse_gate`) | upsert | id | An eviction |
 | Definition rows (`transform_definitions`) | `FOR KEY SHARE`, `FOR SHARE`, `FOR NO KEY UPDATE` or `FOR UPDATE` | id | `KEY SHARE`: a fan-out chunk, a plan job before it enqueues chunks, a GC batch (`NOWAIT`). `SHARE`: a define, the definitions whose targets it reads, so a build's start or a pause waits for it. `NO KEY UPDATE`: an eviction, a release, a re-type. `UPDATE`: a pause (every row a transaction pauses, first), a resume, a drop, an edit, a build's or a rebuild's start, a chunk's failure, the capture pass's drift check (every reader of its table, first) |
