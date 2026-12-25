@@ -368,7 +368,7 @@ pub(super) async fn dump_state(raw: &tokio_postgres::Client, token: Option<PgLsn
             )
         })
         .collect();
-    let fixed: [(&str, &str); 15] = [
+    let fixed: [(&str, &str); 17] = [
         (
             "segment_pointer",
             "select active_seq, ring_slot from segment_pointer",
@@ -418,6 +418,19 @@ pub(super) async fn dump_state(raw: &tokio_postgres::Client, token: Option<PgLsn
         (
             "join1_fan_out",
             "select transform_id, count(*), min(origin_lsn)::text, max(gen) from join1_fan_out group by 1 order by 1",
+        ),
+        (
+            "partition_sources",
+            "select table_name, root_oid, to_regclass(table_name)::oid as at_name, \
+                    jsonb_array_length(nodes->'nodes') as nodes, \
+                    (select count(*) from pg_partition_tree(root_oid::oid)) as live_nodes, \
+                    stale, noncompliant \
+               from partition_sources order by 1",
+        ),
+        (
+            "partition_corrections",
+            "select table_name, kind, node_name, cause, now() - queued_at \
+               from partition_corrections order by id limit 20",
         ),
         (
             "activity",

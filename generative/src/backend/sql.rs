@@ -1338,18 +1338,29 @@ pub(super) async fn reported_statuses(
 /// queued part of the second (until the pass schedules the correction), so
 /// definition status alone can't show either.
 ///
+/// A root no longer at its recorded name (renamed away, moved, dropped or
+/// swapped) is table maintenance, not partition maintenance: the pass
+/// pauses its readers and records nothing more until a resume forgets the
+/// tree, so its tree isn't compared. Its readers' pauses are what a check
+/// judges.
+///
 /// It reads the engine's recorded tree as `capture::partitions` writes it
 /// (`nodes.nodes[]`, each `oid` and `inherits_xmin` as `xmin::text`). A
 /// change to that format leaves every source unsettled, so a quiesce times
-/// out naming it (`partition_maintenance_converges_end_to_end` fails); it
-/// can't make one look settled early.
+/// out naming it (`partition_maintenance_converges_end_to_end` fails). The
+/// root's name is matched as the unquoted `schema.table` the engine keys
+/// `partition_sources` by; a change to that would skip the comparison.
 async fn unsettled_partitions(
     raw: &tokio_postgres::Client,
 ) -> Result<Vec<String>, tokio_postgres::Error> {
     let rows = raw
         .query(
             "select s.table_name from partition_sources s \
-             where (select array_agg((n->>'oid') || ':' || coalesce(n->>'inherits_xmin', '') \
+             where exists (select 1 from pg_catalog.pg_class c \
+                           join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+                           where c.oid = s.root_oid::oid \
+                             and n.nspname || '.' || c.relname = s.table_name) \
+               and (select array_agg((n->>'oid') || ':' || coalesce(n->>'inherits_xmin', '') \
                                      order by (n->>'oid')::bigint) \
                     from jsonb_array_elements(s.nodes->'nodes') n) \
                    is distinct from \

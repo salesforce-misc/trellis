@@ -3581,14 +3581,9 @@ async fn a_chained_readers_upstream_paused_leaves_it_catching_up_until_the_upstr
     assert!(followed, "no reader followed its upstream's RESUME");
 }
 
-/// A chained 1-1 `JOIN` on `ja.k = ub.id AND ja.t = ub.t1`, where `ub`
-/// computes `t1 = jb.t + 0`, with `jb.t` outgrown to `numeric` (#2518): `ub`
-/// pauses and its reader reports `catching_up`. `ub`'s `RESUME` re-types
-/// `ub.t1` to `numeric`, a join key define refuses, so the engine pauses
-/// the reader (T0062) rather than join on it, and the reader's own `RESUME`
-/// refuses with that code.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it() {
+/// A chained 1-1 `JOIN` `j0` on `ja.k = ub.id AND ja.t = ub.t1`, where `ub`
+/// computes `t1 = jb.t + 0` (#2518).
+fn chained_join_on_a_computed_key() -> Program {
     use generative::generate::join::{JoinBuildDraws, JoinOpKind, KeyShape};
     use generative::generate::join_chained::{ChainSpec, Computed, Form, one_to_one_chained_case};
     use generative::generate::join_one_to_one::{
@@ -3633,7 +3628,7 @@ async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it()
         actions: Vec::new(),
         settle_after_install: false,
     };
-    let program = for_source_ddl(
+    for_source_ddl(
         one_to_one_chained_case(
             &specs,
             &chain,
@@ -3646,7 +3641,17 @@ async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it()
             50,
         )
         .program,
-    );
+    )
+}
+
+/// [`chained_join_on_a_computed_key`] with `jb.t` outgrown to `numeric` (#2518): `ub`
+/// pauses and its reader reports `catching_up`. `ub`'s `RESUME` re-types
+/// `ub.t1` to `numeric`, a join key define refuses, so the engine pauses
+/// the reader (T0062) rather than join on it, and the reader's own `RESUME`
+/// refuses with that code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it() {
+    let program = chained_join_on_a_computed_key();
     let verdicts = run_join_event(
         &TestCluster::start(),
         &program,
@@ -3671,6 +3676,110 @@ async fn a_chained_readers_join_key_outgrown_by_its_upstreams_resume_pauses_it()
         }
     }
     assert_eq!(readers, 1, "{verdicts:?}");
+}
+
+/// [`chained_join_on_a_computed_key`] with `ja.t` outgrown to `numeric`,
+/// which pauses `j0` (T0062), then `jb` renamed, which pauses `ub` too
+/// (#2548). At the check after the rename `ub`'s `RESUME` rebuilds it, and
+/// `j0`'s, judged next, waits for `ub` to go live (ADR-0014) before it
+/// re-validates, so it is accepted and refused afterwards, leaving `j0`
+/// paused with the refusal's code: a refused `RESUME` like a direct one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_queued_behind_its_upstreams_rebuild_and_refused_after_it_is_refused() {
+    let program = chained_join_on_a_computed_key();
+    let retype = SourceDdlEvent {
+        op: 1,
+        table: "ja".to_string(),
+        action: retype("t", NUMERIC_16_2, true, RetypeShape::Outgrow),
+        window: 0,
+        pass_inside: true,
+    };
+    let rename = SourceDdlEvent {
+        op: 2,
+        table: "jb".to_string(),
+        action: SourceDdl::RenameTable,
+        window: 2,
+        pass_inside: true,
+    };
+    let plan = SourceDdlPlan {
+        lanes: 4,
+        lead: 0,
+        race_pass: false,
+        events: vec![retype, rename.clone()],
+    };
+    let run = run(&TestCluster::start(), &program, &plan)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (_, judged) = run
+        .checks
+        .iter()
+        .find(|(fired, _)| fired.as_ref() == Some(&rename))
+        .expect("a check after the rename");
+    let j0 = judged
+        .iter()
+        .find(|judged| judged.target == "j0")
+        .expect("j0 is judged");
+    assert!(
+        matches!(&j0.verdict, Verdict::ResumeRefused { code, .. } if code == "T0062"),
+        "{judged:?}"
+    );
+}
+
+/// A partitioned source renamed away for good right after one of its leaves
+/// is dropped, with no pass between (#2549): the pass that follows sees the
+/// root gone and pauses its reader before it records the drop, and never
+/// records the tree again short of a resume. The quiesce doesn't wait for
+/// that tree; the reader is paused and its `RESUME` refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partitioned_source_renamed_away_after_unrecorded_maintenance_settles_paused() {
+    use generative::generate::partition::{
+        MaintenanceKind, PartitionDraw, add_partition_maintenance,
+    };
+    let spec = TableSpec {
+        seed_values: vec![(Some(10), Some(1)), (Some(20), Some(2))],
+        text_values: vec![None, None],
+        bool_values: vec![None, None],
+        uuid_values: vec![None, None],
+        grain_values: vec![Some("0".to_string()), Some("1".to_string())],
+        mutates: Vec::new(),
+    };
+    let aggregate = DefShape::Aggregate {
+        functions: vec![AggregateFn::Sum(AggregateColumn::C1), AggregateFn::Count],
+    };
+    let program = build_program_multi_with_shapes(&[spec], &[(0, aggregate)]);
+    let program = partition_table(
+        program,
+        0,
+        PartitionStrategy::List {
+            values: 2,
+            default: false,
+        },
+    );
+    let at = program.ops.len();
+    let program = add_partition_maintenance(
+        program,
+        0,
+        &[PartitionDraw::Maintenance {
+            at,
+            pick: 0,
+            kind: MaintenanceKind::Drop,
+        }],
+    );
+    let dropped = program.ops.len() - 1;
+    let event = SourceDdlEvent {
+        op: dropped,
+        table: program.tables[0].name.clone(),
+        action: SourceDdl::RenameTableAway,
+        window: 0,
+        pass_inside: true,
+    };
+    assert!(event.partitioned(&program));
+    for verdict in run_one(&program, event).await {
+        assert!(
+            matches!(verdict, Verdict::ResumeRefused { .. }),
+            "{verdict:?}"
+        );
+    }
 }
 
 /// A collation change on a plain table, fired right after a leaf of

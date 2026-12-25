@@ -179,6 +179,12 @@ pub fn after_resume(
             code: code.to_string(),
         });
     }
+    if let Some(code) = refused_later(state) {
+        return Ok(Verdict::ResumeRefused {
+            reason: reason.to_string(),
+            code,
+        });
+    }
     if state.status != "live" {
         return Err(format!(
             "paused ({reason}); after its RESUME settled it is {state}"
@@ -195,6 +201,20 @@ pub fn after_resume(
             "paused ({reason}); its RESUME settled live but the oracle can't recompute it"
         )),
     }
+}
+
+/// The code of a `RESUME` the engine accepted and refused afterwards, once
+/// it re-validated: one queued behind an upstream's rebuild (ADR-0014), or
+/// behind the re-typing of its copies. It leaves the definition paused with
+/// a reason the engine marks as its resume's refusal, which carries the code
+/// as a refusal at the `RESUME` would.
+fn refused_later(state: &DefinitionState) -> Option<String> {
+    let reason = state.reason.as_deref().filter(|_| state.is_paused())?;
+    let (_kind, error) = reason.split_once(": ")?;
+    error
+        .starts_with("the resume was refused: ")
+        .then(|| error_code(error))
+        .flatten()
 }
 
 /// What the look after an upstream's `RESUME` makes of a
@@ -913,6 +933,30 @@ mod tests {
         assert!(after_resume("r", Err("no code".to_string()), &live, None, None).is_err());
         assert!(after_resume("r", Ok(()), &live, Some(true), None).is_err());
         assert!(after_resume("r", Ok(()), &state("paused", Some("r")), Some(false), None).is_err());
+    }
+
+    /// A `RESUME` the engine accepted and refused once it re-validated ends
+    /// refused with that refusal's code.
+    #[test]
+    fn a_resume_refused_after_it_was_accepted_ends_refused() {
+        let refused = "capture: the resume was refused: define would refuse the definition \
+                       as the schema stands now: T0062: definition failed validation";
+        assert_eq!(
+            after_resume("r", Ok(()), &state("paused", Some(refused)), None, None),
+            Ok(Verdict::ResumeRefused {
+                reason: "r".to_string(),
+                code: "T0062".to_string(),
+            })
+        );
+        // Only the engine's record of a refused resume, with a code: a pause
+        // reason that names a code a RESUME would refuse with isn't one.
+        let pending = "capture: column t is now numeric. RESUME would refuse: T0062";
+        assert!(after_resume("r", Ok(()), &state("paused", Some(pending)), None, None).is_err());
+        let uncoded = "capture: the resume was refused: something without a code";
+        assert!(after_resume("r", Ok(()), &state("paused", Some(uncoded)), None, None).is_err());
+        assert!(
+            after_resume("r", Ok(()), &state("live", Some(refused)), Some(true), None).is_err()
+        );
     }
 
     /// An accepted `RESUME` that waits behind an upstream whose own `RESUME`

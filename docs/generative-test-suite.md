@@ -1228,7 +1228,8 @@ The actions, cheapest-first (every one below is built):
    nothing a pass writes. The oracle doesn't model the pause policy: after each op,
    `run::judge` holds every definition to **never silently wrong**. It is
    exact; or paused with a reason, and exact after its `RESUME` (or the
-   `RESUME` refuses with a code); or wrong only as an entry of
+   `RESUME` refuses with a code, at once or after it waited for an
+   upstream); or wrong only as an entry of
    [known correctness gaps](known-correctness-gaps.md) the drawn shape names
    on the server under test (`gaps::Gap`, by the entry's stable anchor; the
    run probes whether the server versions attributes), which `self_check` reports
