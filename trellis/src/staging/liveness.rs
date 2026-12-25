@@ -23,6 +23,7 @@ use tokio::time::MissedTickBehavior;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, GenericClient};
 
+use super::claim;
 use super::error::StagingError;
 
 // ---------------------------------------------------------------------
@@ -245,18 +246,6 @@ const DAEMON_REFRESH_SQL: &str = "\
     from locked l \
     where c.seg_seq = l.seg_seq and c.bucket = l.bucket";
 
-/// Bumps `drainers.last_seen` for every distinct claimant in the daemon's
-/// registry: a worker holding a claim the daemon is refreshing is, by
-/// definition, a live drainer. A `Client` also registers its live drain
-/// threads on a cadence of its own ([`super::claim::register_drainers`]), so
-/// this is the same refresh from a second source: it keeps the row of a
-/// claimant that uses the daemon without a `Client` counted
-/// through a drain longer than the drainer window.
-const DAEMON_DRAINER_REFRESH_SQL: &str = "\
-    insert into drainers (drainer_id, last_seen) \
-    select distinct d, now() from unnest($1::text[]) as d \
-    on conflict (drainer_id) do update set last_seen = excluded.last_seen";
-
 /// [`HeartbeatDaemon`] tuning. Defaults are a 5 s interval and a minute
 /// idle; tests use much shorter windows.
 #[derive(Debug, Clone)]
@@ -288,7 +277,7 @@ type Registry = Arc<AsyncMutex<HashSet<(i64, String)>>>;
 /// than against how much work any one drain is doing, which is why the bulk
 /// shape doesn't livelock the reclaim sweep. On the same tick it keeps each
 /// registered claimant's `drainers.last_seen` fresh too
-/// (`DAEMON_DRAINER_REFRESH_SQL`), so a worker stays counted as live for as
+/// (`claim::DRAINER_REFRESH_SQL`), so a worker stays counted as live for as
 /// long as a drain holds its claims.
 ///
 /// The background task inspects its registry once per `interval`, on a
@@ -474,7 +463,7 @@ async fn run_daemon(
                 crate::fence::execute(c, DAEMON_REFRESH_SQL, &[&seg_seqs, &claimed_bys]).await;
             let seen = match refreshed {
                 Ok(_) => {
-                    crate::fence::execute(c, DAEMON_DRAINER_REFRESH_SQL, &[&claimed_bys]).await
+                    crate::fence::execute(c, claim::DRAINER_REFRESH_SQL, &[&claimed_bys]).await
                 }
                 Err(err) => Err(err),
             };

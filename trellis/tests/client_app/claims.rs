@@ -505,6 +505,76 @@ async fn the_drainer_sweep_deletes_only_rows_older_than_its_horizon() {
     assert_eq!(left, ["live"]);
 }
 
+/// `register_drainers` and the heartbeat daemon upsert overlapping drainer
+/// ids concurrently, so both must lock rows in one order (sorted) whatever
+/// order the ids arrive in, or two upserts deadlock. A blocker holds the
+/// middle row; the upsert, given the ids in reverse, parks on it, and by then
+/// it holds exactly the rows that sort before it.
+#[tokio::test]
+async fn the_drainer_upsert_locks_rows_in_sorted_order() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let seed = connect_raw(db.dsn()).await;
+    let ids: Vec<String> = (0..20).map(|i| format!("d{i:02}")).collect();
+    claim::register_drainers(&seed, &ids)
+        .await
+        .expect("seed the drainer rows");
+
+    let mut blocker = connect_raw(db.dsn()).await;
+    let blocker_txn = blocker.transaction().await.expect("begin blocker");
+    blocker_txn
+        .execute(
+            "select 1 from drainers where drainer_id = 'd10' for update",
+            &[],
+        )
+        .await
+        .expect("lock the middle row");
+
+    let upserter = connect_raw(db.dsn()).await;
+    let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+    let upsert = tokio::spawn(async move {
+        claim::register_drainers(&upserter, &reversed)
+            .await
+            .expect("upsert behind the blocker");
+    });
+
+    // Waiting on a precondition, not on convergence: the upsert is parked
+    // on the blocker's row lock.
+    testkit::wait_until(
+        "the upsert to block on the middle row",
+        Duration::from_secs(30),
+        || async {
+            seed.query_one(
+                "select exists (select 1 from pg_stat_activity \
+                 where datname = current_database() and wait_event_type = 'Lock')",
+                &[],
+            )
+            .await
+            .expect("read pg_stat_activity")
+            .get::<_, bool>(0)
+        },
+    )
+    .await;
+
+    let mut probe = connect_raw(db.dsn()).await;
+    let probe_txn = probe.transaction().await.expect("begin probe");
+    let unlocked: Vec<String> = probe_txn
+        .query(
+            "select drainer_id from drainers order by drainer_id for update skip locked",
+            &[],
+        )
+        .await
+        .expect("read the rows nobody holds")
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    probe_txn.rollback().await.expect("release the probe");
+    assert_eq!(unlocked, ids[11..]);
+
+    blocker_txn.commit().await.expect("release the blocker");
+    upsert.await.expect("upsert task");
+}
+
 #[tokio::test]
 async fn held_share_reads_the_claims_table_rather_than_recomputing() {
     let cluster = TestCluster::start();

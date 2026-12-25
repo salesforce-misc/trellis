@@ -73,6 +73,18 @@ pub(crate) fn min_rows_to_split() -> i64 {
 /// toward the share denominator claim-time sizing divides by.
 pub const DEFAULT_DRAINER_WINDOW: Duration = Duration::from_secs(30);
 
+/// The drainer upsert shared by [`register_drainers`] and the heartbeat
+/// daemon (`liveness`), which write overlapping ids concurrently. `order by d`
+/// makes both lock rows in one order, so they can't deadlock: the insert
+/// pulls rows from the sorted select one at a time and locks each conflicting
+/// row as it arrives (Postgres's executor behaviour, not a documented
+/// guarantee; `claims::the_drainer_upsert_locks_rows_in_sorted_order` pins it).
+/// `distinct`: one statement can't update the same row twice.
+pub(super) const DRAINER_REFRESH_SQL: &str = "\
+    insert into drainers (drainer_id, last_seen) \
+    select distinct d, now() from unnest($1::text[]) as d order by d \
+    on conflict (drainer_id) do update set last_seen = excluded.last_seen";
+
 /// Upserts one row per id in the drainer registry, bumping `last_seen` to now
 /// — the registration half of the share denominator [`count_live_drainers`]
 /// reads. A drainer is one drain thread (its `claimed_by`), and the share
@@ -88,14 +100,7 @@ pub async fn register_drainers<S: AsRef<str>>(
         return Ok(());
     }
     let ids: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
-    client
-        .execute(
-            "insert into drainers (drainer_id, last_seen) \
-             select distinct d, now() from unnest($1::text[]) as d \
-             on conflict (drainer_id) do update set last_seen = excluded.last_seen",
-            &[&ids],
-        )
-        .await?;
+    client.execute(DRAINER_REFRESH_SQL, &[&ids]).await?;
     Ok(())
 }
 
