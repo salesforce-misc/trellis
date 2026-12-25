@@ -72,6 +72,8 @@ PROBE_ORACLE = (
     f" from public.{PROBE_TARGET}) union all (select id, uname from public.{PROBE_TARGET} except all"
     " select id, name from accounts)) x"
 )
+# The instance predates accounts.score and accounts.code (schema.sql): no load writes them.
+MIX = "update_score=0,update_code=0"
 # Definitions nothing else reads (acct_order_totals feeds big_accts): paused, dropped and redefined.
 CHURNABLE = ["acct_view", "region_totals", "region_order_totals", "order_view", "big_accts"]
 # Routine source migrations, one a day in this order; the cycle is idempotent and none should
@@ -784,7 +786,7 @@ def run_round(c, h, n, schedule):
     start_at = time.time() + 2
     h.timeline = (start_at, segments)
     load_out = os.path.join(round_dir, "load.log")
-    lg = chaos.start_loadgen(h, schedule, TPS, THREADS, "", start_at, load_out, track_orders=True)
+    lg = chaos.start_loadgen(h, schedule, TPS, THREADS, MIX, start_at, load_out, track_orders=True)
     prober = threading.Thread(target=chaos.prober, args=(h, 30), daemon=True)
     prober.start()
     h.event(f"round {n}: {schedule} at {TPS} tps")
@@ -911,7 +913,7 @@ def churn(c, h):
     h.event(f"churn {n}: pause {plan['pause']}, redefine {plan['redefine']}, migration {name}")
     failures = [apply(h, f"PAUSE TRANSFORM {plan['pause']}")]
     load_out = os.path.join(h.run_dir, f"churn-{n:04d}-load.log")
-    chaos.start_loadgen(h, "steady:60", TPS, THREADS, "", time.time() + 1, load_out, track_orders=True).wait()
+    chaos.start_loadgen(h, "steady:60", TPS, THREADS, MIX, time.time() + 1, load_out, track_orders=True).wait()
     rows = chaos.load_totals(load_out)["rows"]
     failures.append(apply(h, f"RESUME TRANSFORM {plan['pause']}"))
     failures.append(apply(h, f"PAUSE TRANSFORM {plan['redefine']}"))  # DROP takes a paused definition

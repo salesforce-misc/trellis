@@ -4,7 +4,8 @@
 Each thread runs single-statement autocommit transactions drawn from MIX, paced so
 the threads together offer the rate of the current SCHEDULE segment. A schedule is
 `PROFILE:SECS[:RATE],...`; the profiles are idle (no writes), trickle (default one a
-minute), steady (default TPS) and spike (default 10x TPS). RATE is `N` per second,
+minute), steady (default TPS), spike (default 10x TPS) and saw (a ramp from near
+zero up to RATE, default 10x TPS, over the segment; consecutive ones make a sawtooth). RATE is `N` per second,
 `N/m` per minute or `xN` times TPS. Any error (a restart, a terminated backend, a
 refused connection) closes the connection; the next statement reconnects. Every 30 s
 it prints the rate and the errors seen, and at the end one JSON line:
@@ -41,6 +42,9 @@ OPS = {
         " on conflict (id) do update set name = excluded.name || 'x'",
     ),
     "delete_account": (3, "delete from accounts where id = %(aid)s"),
+    # Quarters, so float sums stay exact in any order (schema.sql).
+    "update_score": (6, "update accounts set score = %(amt)s / 4.0 where id = %(aid)s"),
+    "update_code": (2, "update accounts set code = 'c' || (%(amt)s %% 20) where id = %(aid)s"),
 }
 
 
@@ -72,7 +76,10 @@ def params(accounts, orders, hi=0):
     }
 
 
-PROFILES = {"idle": "0", "trickle": "1/m", "steady": "x1", "spike": "x10"}  # default rates
+# Default rates. `saw` ramps linearly from SAW_FLOOR of RATE up to RATE over its segment, then the
+# next segment starts again from the bottom: a run of them is a sawtooth.
+PROFILES = {"idle": "0", "trickle": "1/m", "steady": "x1", "spike": "x10", "saw": "x10"}
+SAW_FLOOR = 0.1
 
 
 def parse_rate(text, base_tps):
@@ -122,18 +129,18 @@ class Pacer:
 
     def __init__(self, segments, start):
         self.lock = threading.Lock()
-        self.bounds = []  # (start, end, index, tps)
+        self.bounds = []  # (start, end, index, tps, ramps up)
         t = start
-        for i, (_, secs, tps) in enumerate(segments):
-            self.bounds.append((t, t + secs, i, tps))
+        for i, (profile, secs, tps) in enumerate(segments):
+            self.bounds.append((t, t + secs, i, tps, profile == "saw"))
             t += secs
         self.end = t
         self.next = start
 
     def segment_at(self, t):
-        for s, e, i, tps in self.bounds:
+        for s, e, i, tps, saw in self.bounds:
             if s <= t < e:
-                return s, e, i, tps
+                return s, e, i, tps, saw
         return None
 
     def take(self, now):
@@ -151,11 +158,12 @@ class Pacer:
                 seg = self.segment_at(t)
                 if seg is None:
                     return None
-                s, e, i, tps = seg
+                s, e, i, tps, saw = seg
                 if tps > 0:
                     break
                 t = e
-            self.next = min(t + 1 / tps, e)
+            rate = max(tps * (t - s) / (e - s), tps * SAW_FLOOR) if saw else tps
+            self.next = min(t + 1 / rate, e)
             return t, i
 
 

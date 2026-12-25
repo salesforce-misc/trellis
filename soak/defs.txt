@@ -4,3 +4,9 @@ TRANSFORM acct_order_totals FROM orders GROUP BY account_id SELECT account_id AS
 TRANSFORM region_order_totals FROM orders JOIN accounts ON orders.account_id = accounts.id GROUP BY accounts.region SELECT accounts.region AS region, SUM(orders.amount) AS total, COUNT(*) AS n
 TRANSFORM order_view FROM orders LEFT JOIN accounts ON orders.account_id = accounts.id SELECT accounts.name AS acct_name, accounts.region AS region, orders.amount AS amount, orders.status AS status
 TRANSFORM big_accts FROM acct_order_totals SELECT total AS total, n AS n WHERE total > 1700
+TRANSFORM paid_view FROM orders JOIN accounts ON orders.account_id = accounts.id SELECT orders.amount AS amount, accounts.name AS acct_name, accounts.region AS region WHERE orders.status = 'paid' AND accounts.active
+TRANSFORM region_paid FROM orders JOIN accounts ON orders.account_id = accounts.id GROUP BY accounts.region SELECT accounts.region AS region, COUNT(*) AS n, SUM(orders.amount) AS total WHERE orders.status = 'paid' AND accounts.active
+TRANSFORM code_scores FROM accounts GROUP BY code SELECT code AS code, COUNT(*) AS n, SUM(score) AS total_score, AVG(score) AS avg_score WHERE score > 100
+TRANSFORM acct_codes FROM accounts SELECT code AS code, score * 2 AS score2 WHERE active
+TRANSFORM acct_profile FROM accounts JOIN regions ON accounts.region = regions.id LEFT JOIN acct_order_totals ON accounts.id = acct_order_totals.account_id SELECT regions.name AS region_name, accounts.score AS score, acct_order_totals.total AS order_total, accounts.code AS code WHERE accounts.active AND regions.id <= 45
+TRANSFORM region_scores FROM acct_profile GROUP BY region_name WITHOUT SOURCE INDEX SELECT region_name AS region_name, COUNT(*) AS n, SUM(score) AS total_score, AVG(order_total) AS avg_total WHERE order_total > 100
