@@ -47,6 +47,8 @@ pub enum Gap {
     PreClaimBuildChunk,
     /// `docs/known-correctness-gaps.md#truncate-marker-key-across-upgrade`
     TruncateMarkerKeyAcrossUpgrade,
+    /// `docs/known-correctness-gaps.md#trimmed-char-copy-across-upgrade`
+    TrimmedCharCopyAcrossUpgrade,
 }
 
 /// The repair an entry documents, as the harness runs it: through library
@@ -71,7 +73,7 @@ pub enum Repair {
 
 impl Gap {
     /// Every entry, in the register's order.
-    pub const ALL: [Gap; 17] = [
+    pub const ALL: [Gap; 18] = [
         Gap::AlterTypeRewrite,
         Gap::EnumLabelReadded,
         Gap::ColumnNameSwap,
@@ -89,6 +91,7 @@ impl Gap {
         Gap::TransactionPooler,
         Gap::PreClaimBuildChunk,
         Gap::TruncateMarkerKeyAcrossUpgrade,
+        Gap::TrimmedCharCopyAcrossUpgrade,
     ];
 
     /// The entry's stable anchor in `docs/known-correctness-gaps.md`.
@@ -111,6 +114,7 @@ impl Gap {
             Gap::TransactionPooler => "transaction-pooler",
             Gap::PreClaimBuildChunk => "pre-claim-build-chunk",
             Gap::TruncateMarkerKeyAcrossUpgrade => "truncate-marker-key-across-upgrade",
+            Gap::TrimmedCharCopyAcrossUpgrade => "trimmed-char-copy-across-upgrade",
         }
     }
 
@@ -136,7 +140,8 @@ impl Gap {
             | Gap::UnloggedSourceReset
             | Gap::RepeatableReadOldKey
             | Gap::PreClaimBuildChunk
-            | Gap::TruncateMarkerKeyAcrossUpgrade => Repair::RequestBackfill,
+            | Gap::TruncateMarkerKeyAcrossUpgrade
+            | Gap::TrimmedCharCopyAcrossUpgrade => Repair::RequestBackfill,
         }
     }
 }

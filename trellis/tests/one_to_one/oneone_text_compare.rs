@@ -221,3 +221,54 @@ async fn the_other_passthrough_types_compare_by_text() {
     );
     assert_eq!(self_check(d.db.dsn()).await, "Converged");
 }
+
+/// A Re-derive (a `Recompute`, as fan-out, `RESUME` and a rebuild stage)
+/// re-reads the live source row. It must render each column with the type's
+/// output function, as a capture trigger's image does: `char(n)`'s `::text`
+/// strips the padding, and the upsert then overwrote the padded copy with
+/// the trimmed text (#2531). `boolean` and `inet` are the other types whose
+/// `::text` is not their output function; they round-trip to the same text
+/// anyway, and ride along to pin that.
+#[tokio::test]
+async fn a_rederive_keeps_the_sources_rendering() {
+    let mut d = Driver::start(
+        "create table public.t (id integer primary key, v char(8), b boolean, e inet)",
+        &[
+            ("id", int4()),
+            ("v", ValueType::Text),
+            ("b", ValueType::Boolean),
+            ("e", ValueType::Other(PgType::Inet)),
+        ],
+        &["TRANSFORM c FROM public.t SELECT v AS v, b AS b, e AS e"],
+        &["public.t"],
+    )
+    .await;
+    d.write("insert into public.t values (1, 'c12', true, '10.0.0.1')")
+        .await;
+    d.settle().await;
+    let all = "select id, format('[%s|%s|%s]', v, b, e) collate \"C\" from public";
+    let diverged = format!("(({all}.c) except ({all}.t)) union all (({all}.t) except ({all}.c))");
+    assert_eq!(
+        d.rows(&diverged).await,
+        Vec::<String>::new(),
+        "after the seed"
+    );
+    d.stage_recomputes("public.t", &["1"]).await;
+    d.settle().await;
+    assert_eq!(
+        d.rows("select format('[%s|%s|%s]', v, b, e) from public.c")
+            .await,
+        // `rows` reads each row as a record's text, which quotes a blank.
+        vec![r#"("[c12     |t|10.0.0.1]")"#.to_string()],
+        "the Re-derive rewrote the copy"
+    );
+    assert_eq!(self_check(d.db.dsn()).await, "Converged");
+    // `self_check` compared both sides' `::text`, which trims both, so it
+    // couldn't see the lost padding either.
+    d.ctl
+        .batch_execute("update public.c set v = 'c12'")
+        .await
+        .expect("trim the copy by hand");
+    let verdict = self_check(d.db.dsn()).await;
+    assert_ne!(verdict, "Converged", "self_check missed the trimmed copy");
+}

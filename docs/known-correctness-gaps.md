@@ -55,6 +55,7 @@ self-check` runs it from the CLI.
 | **Upgrades** | | |
 | [An old release's build chunk after the claim](#an-old-releases-build-chunk-after-the-claim) | `self_check` | closed from 0.4.0 on |
 | [A source key equal to the truncate marker across the 0.5.0 upgrade](#a-source-key-equal-to-the-truncate-marker-across-the-050-upgrade) | `self_check` | closed from 0.5.0 on |
+| [A `char(n)` copy trimmed by 0.4.x, after the upgrade](#a-charn-copy-trimmed-by-04x-after-the-upgrade) | `self_check` | repaired by `request_backfill` |
 
 ## Preconditions
 
@@ -682,6 +683,27 @@ repeat. Rolling back, it skips the change in every target.
 **Repair:** `request_backfill` the table.
 
 **Ends with:** closed for every move between 0.5.0 and later releases.
+
+<a id="trimmed-char-copy-across-upgrade"></a>
+
+### A `char(n)` copy trimmed by 0.4.x, after the upgrade
+
+**When:** upgrading from 0.4.x or earlier, with a 1-1 or 1-1 `JOIN`
+definition that copies a `char(n)` column
+([from a release before 0.5.0](upgrading.md#from-a-release-before-050)).
+
+**What goes wrong:** those releases re-read a key with `::text`, which drops
+a `char(n)`'s trailing blanks, and wrote the trimmed text into the target
+(and a 1-1 `JOIN`'s `R` and `M` tables). The value is equal under `char(n)`
+comparison; a client reading text sees `c3` for `c3      `. The release that
+fixes the re-read does not touch rows already written: a key's next change
+repairs it, so a key whose source row has not changed since stays trimmed.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the definition's source.
+
+**Ends with:** repaired by that backfill; no new damage from 0.5.0 on.
 
 ## Repairing a gap
 

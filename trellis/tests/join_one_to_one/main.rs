@@ -10,6 +10,7 @@
 #[allow(dead_code, unused_imports)]
 mod support;
 
+mod join_one_to_one_bpchar_repair;
 mod join_one_to_one_build;
 mod join_one_to_one_fan_out;
 mod join_one_to_one_interleavings;

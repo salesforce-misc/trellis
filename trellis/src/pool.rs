@@ -1103,6 +1103,23 @@ pub(crate) fn quote_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// `col` (an SQL expression) as a row image carries it: its type's
+/// output function's text, or `NULL`. A capture trigger's image and a live
+/// re-read of a row (`staging::apply::row_as_text_jsonb_sql`) both render
+/// through this, so they agree byte for byte.
+///
+/// Not `::text`: a `char(n)`'s cast strips its padding, and `boolean`'s and
+/// `inet`'s casts are dedicated functions (`true`, `10.0.0.1/32`) where the
+/// output function prints `t` and `10.0.0.1`.
+///
+/// The null test is `num_nulls`, not `IS NULL`. On a composite value `IS
+/// NULL` is also true when every field is null, so `ROW(NULL, NULL)` would be
+/// imaged as `NULL` where its output function prints `(,)`. `num_nulls` asks
+/// only whether the value itself is null, for every type.
+pub(crate) fn value_text_sql(col: &str) -> String {
+    format!("case when num_nulls({col}) = 1 then null else format('%s', {col}) end")
+}
+
 /// The most key/value pairs one `jsonb_build_object` call is given.
 /// Postgres caps a function call at 100 arguments (`FUNC_MAX_ARGS`, SQLSTATE
 /// 54023), and a pair is two.

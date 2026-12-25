@@ -828,9 +828,10 @@ pub async fn live_row_columns(
 }
 
 /// `to_jsonb(<alias>.*)`'s replacement: an explicit
-/// `jsonb_build_object('<col>', <alias>."<col>"::text, ...)` over `columns`,
-/// so every value renders as an ordinary `<col>::text` cast would.
-/// `to_jsonb` renders `timestamp`/`timestamptz` with its own ISO-8601 writer
+/// `jsonb_build_object('<col>', <value text>, ...)` over `columns`, each value
+/// rendered as a capture trigger's image renders it
+/// ([`crate::pool::value_text_sql`]: the output function, not `::text`,
+/// which strips a `char(n)`'s padding). `to_jsonb` renders `timestamp`/`timestamptz` with its own ISO-8601 writer
 /// (a `T` where `::text` renders a space), which reads as two distinct
 /// values wherever the renderings are compared as raw text: a join,
 /// `GROUP BY` or primary-key key, or a `MIN`/`MAX` returning its input.
@@ -843,7 +844,10 @@ pub async fn live_row_columns(
 pub fn row_as_text_jsonb_sql(alias: &str, columns: &[String]) -> String {
     let pairs: Vec<String> = columns
         .iter()
-        .map(|col| format!("{}, {alias}.{}::text", quote_literal(col), quote_ident(col)))
+        .map(|col| {
+            let value = crate::pool::value_text_sql(&format!("{alias}.{}", quote_ident(col)));
+            format!("{}, {value}", quote_literal(col))
+        })
         .collect();
     jsonb_build_object_sql(&pairs)
 }

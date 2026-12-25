@@ -123,6 +123,15 @@ then start a process of the new release), or leave with
 [`rollback`](#below-the-catalog-floor). Bump Trellis in a deploy of its own,
 so nothing else in that deploy can stop it there.
 
+### From a release before 0.5.0
+
+A 1-1 or 1-1 `JOIN` definition that copies a `char(n)` column may hold rows
+that 0.4.x and earlier trimmed of their trailing blanks, and 0.5.0 leaves them
+until the key's next change
+([gap](known-correctness-gaps.md#a-charn-copy-trimmed-by-04x-after-the-upgrade)).
+After the upgrade, run `trellis self-check <target>` on each; where it reports
+a divergence, run `trellis backfill <source>`.
+
 ## Rolling back
 
 At or above the [catalog floor](#the-catalog-floor), roll back with the older

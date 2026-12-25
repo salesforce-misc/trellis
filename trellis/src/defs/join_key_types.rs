@@ -96,10 +96,11 @@ const TEXT_STABLE_JOIN_KEY_TYPES: &[KeyTypeSpec] = &[
     // so equality is identity on the stored `(time, zone)` pair, which is
     // what `timetz_out` prints.
     //
-    // `timestamp` is text-stable only because `::text` is the engine's only
-    // renderer: a bare `to_jsonb(t.*)` prints `2024-06-15T12:34:56`, and a
-    // key seeded once each way would become two target rows. Live-row reads
-    // build a per-column `jsonb_build_object` rendered as `::text` is
+    // `timestamp` is text-stable only because its output function (which
+    // its `::text` calls) is the engine's only renderer: a bare
+    // `to_jsonb(t.*)` prints `2024-06-15T12:34:56`, and a key seeded once
+    // each way would become two target rows. Live-row reads build a
+    // per-column `jsonb_build_object` of output-function text
     // (`staging::apply::row_as_text_jsonb_sql`).
     //
     // `interval` stays off: `'24 hours'` and `'1 day'` are one value with
