@@ -291,19 +291,20 @@ jobs:
 
   check-darwin-gem:
     # On the Ruby clients/ruby/.tool-versions pins, from ruby-builder's
-    # builds. Both on an Apple silicon runner: the Intel gem under Rosetta,
-    # with an Intel Ruby, as Intel runners lack Homebrew bottles (and so the
-    # libraries that Ruby links; darwin-x86-ruby-libs.sh builds them).
+    # builds (setup-ruby.sh), not Homebrew's Ruby: Homebrew ships no Intel
+    # bottles, so `brew install ruby` builds from source there. ruby-builder's
+    # macOS Rubies link the runner image's preinstalled Homebrew gmp, libyaml
+    # and openssl@3.
     name: Check ${{ matrix.platform }}
     needs: platform-gem
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: arm64-darwin, arch: arm64 }
-          - { platform: x86_64-darwin, arch: x86_64 }
+          - { platform: arm64-darwin, arch: arm64, runner: macos-15 }
+          - { platform: x86_64-darwin, arch: x86_64, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@v4
 
@@ -312,22 +313,17 @@ jobs:
           name: gem-${{ matrix.platform }}
           path: gems
 
-      - name: Build the Intel Ruby's libraries
-        if: matrix.arch == 'x86_64'
-        run: arch -x86_64 .github/scripts/darwin-x86-ruby-libs.sh
-
       - name: Install Ruby
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bin="$(arch -${{ matrix.arch }} .github/scripts/setup-ruby.sh clients/ruby/.tool-versions)"
+          bin="$(.github/scripts/setup-ruby.sh clients/ruby/.tool-versions)"
           echo "RUBY_BIN=$bin" >> "$GITHUB_ENV"
 
       - name: Install and load the gem
-        # The Ruby binaries are single-architecture, so the Intel one can
-        # only run (and load the gem's extension) as x86_64; the platform
-        # check catches setup-ruby.sh installing the wrong build.
+        # Catches setup-ruby.sh installing another architecture's build, which
+        # would load the wrong gem extension (or none).
         run: |
           set -euo pipefail
           platform="$("$RUBY_BIN/ruby" -e 'print RUBY_PLATFORM')"

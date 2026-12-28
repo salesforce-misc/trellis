@@ -16,10 +16,9 @@
 # as setup-ruby does. Puts the bin directory on $GITHUB_PATH when run in
 # Actions, and prints it either way. The OS build flavor defaults to this
 # machine's (`ubuntu-24.04` on ubuntu-latest, `darwin` on macOS);
-# SETUP_RUBY_OS overrides it. The architecture is this process's: x86_64
-# anywhere, or arm64 on macOS (`arch -x86_64 setup-ruby.sh` installs the
-# Intel build on Apple silicon, for Rosetta). The macOS builds link
-# Homebrew's gmp, libyaml and openssl@3 by absolute path.
+# SETUP_RUBY_OS overrides it. The architecture is this machine's: x86_64
+# anywhere, or arm64 on macOS. The macOS builds link Homebrew's gmp, libyaml
+# and openssl@3 by absolute path, which GitHub's macOS images preinstall.
 # GITHUB_TOKEN, if set, authenticates the one GitHub API call.
 set -euo pipefail
 
@@ -57,12 +56,13 @@ asset="ruby-$version-$SETUP_RUBY_OS-$arch.tar.gz"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# bash 3.2 (macOS) treats "${auth[@]}" on an empty array as unbound under -u.
 auth=()
 if [ -n "${GITHUB_TOKEN:-}" ]; then
   auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
 fi
 expected="$(
-  curl -sSfL "${auth[@]}" -H "Accept: application/vnd.github+json" \
+  curl -sSfL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" \
     "https://api.github.com/repos/ruby/ruby-builder/releases/tags/$tag" |
     jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest'
 )"
