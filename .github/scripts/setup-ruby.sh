@@ -11,11 +11,15 @@
 # usage: setup-ruby.sh <.tool-versions>
 #
 # The builds aren't relocatable: they're configured with the prefix
-# $RUNNER_TOOL_CACHE/Ruby/<version>/x64 (their scripts' shebangs and the
+# $RUNNER_TOOL_CACHE/Ruby/<version>/<arch> (their scripts' shebangs and the
 # interpreter's library path point there), so that's where this puts them,
 # as setup-ruby does. Puts the bin directory on $GITHUB_PATH when run in
 # Actions, and prints it either way. The OS build flavor defaults to this
-# machine's (`ubuntu-24.04` on ubuntu-latest); SETUP_RUBY_OS overrides it.
+# machine's (`ubuntu-24.04` on ubuntu-latest, `darwin` on macOS);
+# SETUP_RUBY_OS overrides it. The architecture is this process's: x86_64
+# anywhere, or arm64 on macOS (`arch -x86_64 setup-ruby.sh` installs the
+# Intel build on Apple silicon, for Rosetta). The macOS builds link
+# Homebrew's gmp, libyaml and openssl@3 by absolute path.
 # GITHUB_TOKEN, if set, authenticates the one GitHub API call.
 set -euo pipefail
 
@@ -28,19 +32,27 @@ if [ -z "$version" ]; then
 fi
 
 if [ -z "${SETUP_RUBY_OS:-}" ]; then
-  # shellcheck disable=SC1091
-  . /etc/os-release
-  SETUP_RUBY_OS="${ID}-${VERSION_ID}"
+  if [ "$(uname -s)" = Darwin ]; then
+    SETUP_RUBY_OS=darwin
+  else
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    SETUP_RUBY_OS="${ID}-${VERSION_ID}"
+  fi
 fi
-if [ "$(uname -m)" != x86_64 ]; then
-  echo "setup-ruby: only x86_64 is supported (CI's runners), not $(uname -m)" >&2
-  exit 1
-fi
+case "$(uname -s)/$(uname -m)" in
+  */x86_64) arch=x64 ;;
+  Darwin/arm64) arch=arm64 ;;
+  *)
+    echo "setup-ruby: only x86_64, or arm64 macOS, is supported (CI's runners), not $(uname -s) $(uname -m)" >&2
+    exit 1
+    ;;
+esac
 
 tool_cache="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}"
-prefix="$tool_cache/Ruby/$version/x64"
+prefix="$tool_cache/Ruby/$version/$arch"
 tag="ruby-$version"
-asset="ruby-$version-$SETUP_RUBY_OS-x64.tar.gz"
+asset="ruby-$version-$SETUP_RUBY_OS-$arch.tar.gz"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -64,9 +76,13 @@ esac
 
 curl -sSfL -o "$work/ruby.tar.gz" \
   "https://github.com/ruby/ruby-builder/releases/download/$tag/$asset"
-echo "$expected  $work/ruby.tar.gz" | sha256sum --check --quiet
+if command -v sha256sum >/dev/null; then
+  echo "$expected  $work/ruby.tar.gz" | sha256sum --check --quiet
+else
+  echo "$expected  $work/ruby.tar.gz" | shasum -a 256 --check --quiet
+fi
 
-# The tarball holds a single `x64/` directory, the prefix's last component.
+# The tarball holds a single `<arch>/` directory, the prefix's last component.
 mkdir -p "$(dirname "$prefix")"
 rm -rf "$prefix"
 tar -xzf "$work/ruby.tar.gz" -C "$(dirname "$prefix")"
