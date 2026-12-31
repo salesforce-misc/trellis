@@ -471,17 +471,22 @@ fn pending_rows_sql(columns: &str, filter: &str, fence: &PendingFence) -> String
     })
 }
 
-/// Whether some change to `table` that carries an image and whose origin is
-/// at or below `gate` hasn't drained yet: it sits in a ring slot a batch
-/// still has to claim. The capture gate a
-/// trigger install or widen records (`capture::gate`) holds a
-/// definition's build while this is true, so no row staged by the replaced
-/// capture function reaches a definition that starts applying with it.
+/// Whether `table` has a pending change
+/// ([`super::page::ring_row_pending_sql`]) at or below `gate` that a build
+/// must not start ahead of. The capture gate a trigger install or widen
+/// records (`capture::gate`) holds a definition's build while this is true.
+/// A row of unknown origin (`NULL`) counts as old.
 ///
-/// "Pending" is [`super::page::ring_row_pending_sql`]'s. A row of unknown
-/// origin (`NULL`) is conservatively old. `recompute`, `truncate`, `node_truncate`
-/// and `schema_changed` rows carry no image a reader could miss a column of,
-/// so they don't hold the gate.
+/// Two kinds of row count:
+///
+/// - one with an image, which the replaced capture function may have staged
+///   without a column the definition reads;
+/// - a `truncate`: its page clears every applying target with its basis, and
+///   so a build that already read what follows the truncate. Changes staged
+///   since are then applied again, but a row capture never staged is lost.
+///
+/// `recompute`, `node_truncate` and `schema_changed` rows carry no image and
+/// clear nothing.
 ///
 /// A row held in `poison_held` doesn't count. Its release stages an
 /// image-less `Recompute` (`quarantine::release_key`), so its images never
@@ -491,7 +496,8 @@ fn pending_rows_sql(columns: &str, filter: &str, fence: &PendingFence) -> String
 /// one would hold a definition on another definition's quarantine.
 ///
 /// Reads each slot's rows `S_P` doesn't show, then filters for `table`'s:
-/// no index serves `src_table`. It runs once per reconcile pass, and only for a gated table.
+/// no index serves `src_table`. It runs once per reconcile pass, and only for
+/// a gated table.
 pub async fn table_changes_pending_through(
     client: &impl GenericClient,
     table: &str,
@@ -501,7 +507,7 @@ pub async fn table_changes_pending_through(
         client,
         table,
         gate,
-        " and r.op not in ('recompute', 'truncate', 'schema_changed', 'node_truncate')",
+        " and r.op not in ('recompute', 'schema_changed', 'node_truncate')",
     )
     .await
 }
