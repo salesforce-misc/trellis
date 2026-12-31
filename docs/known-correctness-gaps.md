@@ -56,8 +56,9 @@ self-check` runs it from the CLI.
 | [An old release's build chunk after the claim](#an-old-releases-build-chunk-after-the-claim) | `self_check` | closed from 0.4.0 on |
 | [A source key equal to the truncate marker across the 0.5.0 upgrade](#a-source-key-equal-to-the-truncate-marker-across-the-050-upgrade) | `self_check` | closed from 0.5.0 on |
 | [A `char(n)` copy trimmed by 0.4.x, after the upgrade](#a-charn-copy-trimmed-by-04x-after-the-upgrade) | `self_check` | repaired by `request_backfill` |
-| **Apply order inside a page** | | |
+| **Apply order** | | |
 | [A chained aggregate recomputed before its upstream in the same page](#a-chained-aggregate-recomputed-before-its-upstream-in-the-same-page) | `self_check` | [#2544](https://github.com/salesforce-misc/trellis/issues/2544) |
+| [A rebuild made while a `TRUNCATE` is still draining](#a-rebuild-made-while-a-truncate-is-still-draining) | `self_check` | [#2567](https://github.com/salesforce-misc/trellis/issues/2567) |
 
 ## Preconditions
 
@@ -707,7 +708,7 @@ repairs it, so a key whose source row has not changed since stays trimmed.
 
 **Ends with:** repaired by that backfill; no new damage from 0.5.0 on.
 
-## Apply order inside a page
+## Apply order
 
 <a id="chained-aggregate-recomputed-before-upstream"></a>
 
@@ -732,6 +733,42 @@ counted. The group stays wrong until its next recompute.
 
 **Ends with:** [#2544](https://github.com/salesforce-misc/trellis/issues/2544).
 
+<a id="rebuild-over-undrained-truncate"></a>
+
+### A rebuild made while a `TRUNCATE` is still draining
+
+**When:** a table is truncated and, before the truncate has drained, a reader
+of the table is rebuilt or corrected by:
+
+* an `ALTER TABLE` whose readers Trellis
+  [rebuilds by itself](operations.md#rewrites-that-rebuild-by-themselves);
+* partition maintenance after a `TRUNCATE` of the root: `ATTACH PARTITION` of
+  a filled table, `TRUNCATE` of a partition loaded since, or, where the root
+  has a `DEFAULT` partition, `DETACH PARTITION` or `DROP` of one;
+* `request_backfill`;
+* a `RESUME` or a new definition, where the table's capture triggers are
+  already in place, a newly attached partition's aside. A build that has to
+  install or widen them waits for the truncate, so a bulk load that ends with
+  `ENABLE TRIGGER ALL` is safe. One that puts the triggers back by name with
+  `ENABLE ALWAYS TRIGGER` isn't.
+
+The rebuild must also have read something the ring doesn't carry: values a
+rewrite changed, rows capture never staged, or a partition's rows gone. An
+idle worker drains a truncate within seconds; a backlog keeps the window
+open. A 1-1 `JOIN` isn't affected by a truncate of a joined table.
+
+**What goes wrong:** the truncate clears the rebuilt target. The captured
+changes that follow it are applied again and the rest is lost: rows or groups
+go missing (the target can end up empty), a removed partition's groups come
+back, or an aggregate goes back to the values from before a rewrite.
+
+**Detected by:** `self_check`.
+
+**Repair:** [wait until the truncate has drained](operations.md#runbooks),
+then `request_backfill` the table.
+
+**Ends with:** [#2567](https://github.com/salesforce-misc/trellis/issues/2567).
+
 ## Repairing a gap
 
 Each entry names its repair.
@@ -745,6 +782,11 @@ fixes, what it costs and its `trellis` command:
   its sources.
 * **`PAUSE`, `DROP TRANSFORM` and define again** builds the target from empty.
   It's the repair when a rebuild keeps something wrong.
+
+If the table was truncated,
+[wait until the truncate has drained](operations.md#runbooks) before any of
+them: it can clear a repair made ahead of it
+([above](#a-rebuild-made-while-a-truncate-is-still-draining)).
 
 ## Not gaps
 

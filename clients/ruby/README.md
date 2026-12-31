@@ -799,7 +799,9 @@ end
 ```
 
 `Trellis::TestSupport.resume_capture_disruptions(instance = Trellis.default_instance, timeout_ms: 30_000)`
-does the same without the mixin, after any bulk load. It first pauses the
+does the same without the mixin, after any bulk load (one that starts with a
+`TRUNCATE` disables the triggers before it:
+[runbooks](../../docs/operations.md#runbooks)). It first pauses the
 readers of any disrupted table itself (`Trellis.detect_capture_disruptions`),
 so it doesn't wait for the staging worker's next pass; resumes only the
 definitions paused with `kind: :disruption`; waits until each is `:live` and
