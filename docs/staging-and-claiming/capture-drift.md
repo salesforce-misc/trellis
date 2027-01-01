@@ -541,15 +541,16 @@ them:
   rewrite has touched since (the rewrite clears the default the column's row
   keeps for older rows, as `VACUUM FULL` does); one on a column with a
   compression method, a storage mode or a non-default collation set (the
-  `ALTER` resets each); and a pure widening no copy outgrows.
+  `ALTER` resets each); a pure widening no copy outgrows; and any with no
+  pass between it and a `pg_upgrade` to PostgreSQL 17 or 18.
   Between two passes
   ([known correctness gaps](../known-correctness-gaps.md#capture-disrupted-and-restored-between-two-passes)):
   a table attached to a hierarchy, or given an inheritance child, and
   detached or the child dropped; a capture function replaced and restored by
-  hand; a disruption a restore or `pg_upgrade` records before a pass sees
-  it; a subscription that gains the table and loses it; capture changed
-  outside Trellis on a partitioned source; a read column's name taken by
-  another column and given back
+  hand; a disruption with no pass between it and a `pg_upgrade`; a
+  subscription that gains the table and loses it; capture changed outside
+  Trellis on a partitioned source; a read column's name taken by another
+  column and given back
   ([known correctness gaps](../known-correctness-gaps.md#a-read-columns-name-swapped-with-anothers-and-back-within-one-pass)).
 
 A few routine operations rebuild for nothing, at the cost of one re-read: a

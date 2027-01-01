@@ -558,8 +558,8 @@ impl BlockingTrellis {
         self.start(Job::WatermarkToken)
     }
 
-    /// Blocks until every effect committed at or before `token` has been
-    /// reflected in its target(s), or `timeout` elapses. See
+    /// Blocks until every captured change committed at or before `token` has
+    /// been reflected in its target(s), or `timeout` elapses. See
     /// [`Trellis::await_converged`].
     ///
     /// Like every call, it lasts at most the call's deadline (30 seconds): a

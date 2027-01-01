@@ -250,7 +250,10 @@ async fn other_instances(
     for table in &tables {
         let catalog_schema: String = table.get(0);
         let has_target_schema: bool = table.get(1);
-        let readable: bool = table.get(2);
+        // Null when the instance is dropped after the lookup.
+        let Some(readable) = table.get::<_, Option<bool>>(2) else {
+            continue;
+        };
         let target_schema = if has_target_schema && readable {
             client
                 .query_opt(
@@ -459,6 +462,30 @@ mod tests {
             "{own_target:?}"
         );
         check_catalog_schema(&config_with_target("trellis", "public")).expect("the defaults");
+    }
+
+    /// Another instance dropped while this one reads the list of them isn't
+    /// there. The repeatable-read snapshot holds the list before the drop,
+    /// while the privilege check reads the catalog as it is now.
+    #[tokio::test]
+    async fn an_instance_dropped_while_it_is_listed_is_left_out() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_empty_database().await;
+        let user = db.pool.get().await.expect("connection");
+        user.batch_execute("create schema gone; create table gone.trellis_instance (id integer)")
+            .await
+            .expect("another instance's marker");
+        let client = db.pool.get().await.expect("connection");
+        client
+            .batch_execute("begin isolation level repeatable read")
+            .await
+            .expect("begin");
+        client.query("select 1", &[]).await.expect("the snapshot");
+        user.batch_execute("drop schema gone cascade")
+            .await
+            .expect("drop");
+        let others = other_instances(&client, "trellis").await.expect("list");
+        assert!(others.is_empty());
     }
 
     /// An attach holds the database-wide lock from its check to its marker

@@ -21,6 +21,8 @@ pub enum Gap {
     ColumnNameSwap,
     /// `docs/known-correctness-gaps.md#nondeterministic-collation`
     NondeterministicCollation,
+    /// `docs/known-correctness-gaps.md#regexp-count-recollated`
+    RegexpCountRecollated,
     /// `docs/known-correctness-gaps.md#deferrable-key-replica-duplicate`
     DeferrableKeyReplicaDuplicate,
     /// `docs/known-correctness-gaps.md#capture-disrupted-between-passes`
@@ -29,6 +31,8 @@ pub enum Gap {
     UnloggedSourceReset,
     /// `docs/known-correctness-gaps.md#merge-moves-partition`
     MergeMovesPartition,
+    /// `docs/known-correctness-gaps.md#merge-inserts-then-updates`
+    MergeInsertsThenUpdates,
     /// `docs/known-correctness-gaps.md#source-rename-roundtrip`
     SourceRenameRoundtrip,
     /// `docs/known-correctness-gaps.md#default-partition-short-leaf`
@@ -39,6 +43,8 @@ pub enum Gap {
     OwnedTablesWritten,
     /// `docs/known-correctness-gaps.md#partial-restore`
     PartialRestore,
+    /// `docs/known-correctness-gaps.md#regexp-count-aggregate-collation`
+    RegexpCountAggregateCollation,
     /// `docs/known-correctness-gaps.md#repeatable-read-old-key`
     RepeatableReadOldKey,
     /// `docs/known-correctness-gaps.md#transaction-pooler`
@@ -77,20 +83,23 @@ pub enum Repair {
 
 impl Gap {
     /// Every entry, in the register's order.
-    pub const ALL: [Gap; 20] = [
+    pub const ALL: [Gap; 23] = [
         Gap::AlterTypeRewrite,
         Gap::EnumLabelReadded,
         Gap::ColumnNameSwap,
         Gap::NondeterministicCollation,
+        Gap::RegexpCountRecollated,
         Gap::DeferrableKeyReplicaDuplicate,
         Gap::CaptureDisruptedBetweenPasses,
         Gap::UnloggedSourceReset,
         Gap::MergeMovesPartition,
+        Gap::MergeInsertsThenUpdates,
         Gap::SourceRenameRoundtrip,
         Gap::DefaultPartitionShortLeaf,
         Gap::LeafReattachAroundUpgrade,
         Gap::OwnedTablesWritten,
         Gap::PartialRestore,
+        Gap::RegexpCountAggregateCollation,
         Gap::RepeatableReadOldKey,
         Gap::TransactionPooler,
         Gap::PreClaimBuildChunk,
@@ -107,15 +116,18 @@ impl Gap {
             Gap::EnumLabelReadded => "enum-label-readded",
             Gap::ColumnNameSwap => "column-name-swap",
             Gap::NondeterministicCollation => "nondeterministic-collation",
+            Gap::RegexpCountRecollated => "regexp-count-recollated",
             Gap::DeferrableKeyReplicaDuplicate => "deferrable-key-replica-duplicate",
             Gap::CaptureDisruptedBetweenPasses => "capture-disrupted-between-passes",
             Gap::UnloggedSourceReset => "unlogged-source-reset",
             Gap::MergeMovesPartition => "merge-moves-partition",
+            Gap::MergeInsertsThenUpdates => "merge-inserts-then-updates",
             Gap::SourceRenameRoundtrip => "source-rename-roundtrip",
             Gap::DefaultPartitionShortLeaf => "default-partition-short-leaf",
             Gap::LeafReattachAroundUpgrade => "leaf-reattach-around-upgrade",
             Gap::OwnedTablesWritten => "owned-tables-written",
             Gap::PartialRestore => "partial-restore",
+            Gap::RegexpCountAggregateCollation => "regexp-count-aggregate-collation",
             Gap::RepeatableReadOldKey => "repeatable-read-old-key",
             Gap::TransactionPooler => "transaction-pooler",
             Gap::PreClaimBuildChunk => "pre-claim-build-chunk",
@@ -147,8 +159,11 @@ impl Gap {
             Gap::AlterTypeRewrite
             | Gap::EnumLabelReadded
             | Gap::ColumnNameSwap
+            | Gap::RegexpCountRecollated
             | Gap::CaptureDisruptedBetweenPasses
             | Gap::UnloggedSourceReset
+            | Gap::MergeInsertsThenUpdates
+            | Gap::RegexpCountAggregateCollation
             | Gap::RepeatableReadOldKey
             | Gap::PreClaimBuildChunk
             | Gap::TruncateMarkerKeyAcrossUpgrade

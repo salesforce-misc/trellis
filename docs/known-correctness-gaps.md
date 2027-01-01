@@ -10,8 +10,10 @@ you find one that isn't here, this page has a bug.
 
 Anything Trellis reports isn't a gap: a refusal at define, a pause with a
 `capture_failure`, a held key, a drain holdup, a failing build. Those are
-stops, and [operations](operations.md) says what to do about each one. A gap
-leaves this page when Trellis repairs it, or starts reporting it.
+stops, and [operations](operations.md) says what to do about each one. The time
+between DDL or a `TRUNCATE` and the next reconcile pass isn't a gap either:
+[`live` doesn't cover it](decisions/0002-async-data-flow.md#what-live-promises).
+A gap leaves this page when Trellis repairs it, or starts reporting it.
 
 An aggregate keeps each group's partials (its row count and running sums) and
 applies each captured change to them as a delta, and a `JOIN` does the same for
@@ -36,18 +38,22 @@ self-check` runs it from the CLI.
 | [An enum label renamed and added again](#an-enum-label-renamed-and-added-again) | `self_check` | documented |
 | [A read column's name swapped with another's and back within one pass](#a-read-columns-name-swapped-with-anothers-and-back-within-one-pass) | `self_check` | documented |
 | [A read column given a nondeterministic collation](#a-read-column-given-a-nondeterministic-collation) | `self_check` | [#1643](https://github.com/salesforce-misc/trellis/issues/1643) (research) |
+| [A `REGEXP_COUNT` column given another collation](#a-regexp_count-column-given-another-collation) | `self_check` | [#1568](https://github.com/salesforce-misc/trellis/issues/1568) |
 | **Writes past a unique key** | | |
 | [A duplicate in `b` past a deferrable key under `session_replication_role = replica`](#a-duplicate-in-b-past-a-deferrable-key-under-session_replication_role--replica) | `self_check` | documented |
 | **Writes capture never sees** | | |
 | [Capture disrupted and restored between two passes](#capture-disrupted-and-restored-between-two-passes) | `self_check` | [#1654](https://github.com/salesforce-misc/trellis/issues/1654) (study), otherwise documented |
-| [An unlogged source emptied by a crash or failover](#an-unlogged-source-emptied-by-a-crash-or-failover) | `self_check` | documented |
+| [An unlogged source emptied by a crash or failover](#an-unlogged-source-emptied-by-a-crash-or-failover) | `self_check` | [#2569](https://github.com/salesforce-misc/trellis/issues/2569) |
 | [A `MERGE` that moves a row to another partition](#a-merge-that-moves-a-row-to-another-partition) | `self_check` | a Postgres fix |
+| [A `MERGE` that inserts a row, then updates others](#a-merge-that-inserts-a-row-then-updates-others) | `self_check` | a Postgres minor upgrade |
 | [A partitioned source renamed or re-parented and back within one pass](#a-partitioned-source-renamed-or-re-parented-and-back-within-one-pass) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
 | [A short-lived leaf beside a `DEFAULT` partition](#a-short-lived-leaf-beside-a-default-partition) | `self_check` | documented |
 | [A leaf detached and attached again around a `pg_upgrade`](#a-leaf-detached-and-attached-again-around-a-pg_upgrade) | `self_check` | [#1652](https://github.com/salesforce-misc/trellis/issues/1652) |
 | **Changes made outside Trellis to what it owns** | | |
-| [Rows written into a target, a hidden table or Trellis's schema](#rows-written-into-a-target-a-hidden-table-or-trelliss-schema) | `self_check`, except Trellis's schema | [#1209](https://github.com/salesforce-misc/trellis/issues/1209) |
-| [Part of the database restored from another point in time](#part-of-the-database-restored-from-another-point-in-time) | `self_check` | [#1209](https://github.com/salesforce-misc/trellis/issues/1209) |
+| [Rows written into a target, a hidden table or Trellis's schema](#rows-written-into-a-target-a-hidden-table-or-trelliss-schema) | `self_check`, except a 1-1's ledger and Trellis's schema | documented |
+| [Part of the database restored from another point in time](#part-of-the-database-restored-from-another-point-in-time) | `self_check` | documented |
+| **Collations in aggregates** | | |
+| [An aggregate's `REGEXP_COUNT` over a column with its own collation](#an-aggregates-regexp_count-over-a-column-with-its-own-collation) | `self_check` | [#2583](https://github.com/salesforce-misc/trellis/issues/2583) |
 | **Transaction-id age** | | |
 | [An old key deleted and re-created under `REPEATABLE READ`](#an-old-key-deleted-and-re-created-under-repeatable-read) | `self_check` | documented |
 | **Connections through a pooler** | | |
@@ -59,6 +65,11 @@ self-check` runs it from the CLI.
 | **Apply order** | | |
 | [A chained aggregate recomputed before its upstream in the same page](#a-chained-aggregate-recomputed-before-its-upstream-in-the-same-page) | `self_check` | [#2544](https://github.com/salesforce-misc/trellis/issues/2544) |
 | [A rebuild made while a `TRUNCATE` is still draining](#a-rebuild-made-while-a-truncate-is-still-draining) | `self_check` | [#2567](https://github.com/salesforce-misc/trellis/issues/2567) |
+
+Some gaps need a change made, or made and undone, "within one pass" or
+"between two passes". The staging worker runs a reconcile pass every 5 seconds
+by default, and none while it's stopped, so a deploy or maintenance can make the
+window much longer.
 
 ## Preconditions
 
@@ -76,21 +87,24 @@ while every rule holds.
   undone before the next reconcile pass sees it
   ([embedding — What the staging worker needs from the database](embedding.md#what-the-staging-worker-needs-from-the-database)).
 * **Restore or upgrade the database as a whole: a physical backup, PITR,
-  `pg_upgrade` or a logical dump.** A physical backup, PITR and `pg_upgrade`
-  need nothing. A logical dump (`pg_dump`, `pg_restore`) pauses every
-  definition until it is resumed
-  ([operations](operations.md#runbooks)). Restoring part of the database
-  breaks the guarantee.
+  `pg_upgrade` or a logical dump.** A physical backup and PITR need nothing.
+  Let a reconcile pass run between a `pg_upgrade` and any DDL before or after
+  it. A logical dump (`pg_dump`, `pg_restore`) pauses every definition until it
+  is resumed ([operations](operations.md#runbooks)). Restoring part of the
+  database breaks the guarantee.
 * **Use logged tables as sources.** Postgres empties an unlogged table on a
   crash, a failover or a physical restore.
 * **On a partitioned source, change a partition key with `UPDATE`** (or
-  `DELETE` and `INSERT`), not `MERGE`; rename, move or re-parent the source
-  only while its transforms are paused
+  `DELETE` and `INSERT`), not `MERGE`
+  ([below](#a-merge-that-moves-a-row-to-another-partition)); rename, move or
+  re-parent the source only while its transforms are paused
   ([below](#a-partitioned-source-renamed-or-re-parented-and-back-within-one-pass));
   and let a reconcile pass run between creating or attaching a leaf beside a
-  `DEFAULT` partition and removing it, and between partition maintenance and
-  a `pg_upgrade`
-  ([below](#a-merge-that-moves-a-row-to-another-partition)).
+  `DEFAULT` partition and removing it
+  ([below](#a-short-lived-leaf-beside-a-default-partition)).
+* **Run PostgreSQL 15.20, 16.16, 17.12, 18.7 or a later minor** if a `MERGE`
+  inserts into and updates a partitioned source
+  ([below](#a-merge-that-inserts-a-row-then-updates-others)).
 * **Repair after DDL that rewrites a read column's values** in one of the
   shapes [listed below](#a-columns-values-rewritten-in-place-by-alter-column-type).
 * **Let another column take a read column's name only while the
@@ -99,6 +113,12 @@ while every rule holds.
 * **Change a read column to a nondeterministic collation only while the
   transforms that read it are paused**
   ([below](#a-read-column-given-a-nondeterministic-collation)).
+* **Repair after a column `REGEXP_COUNT` reads gets another collation, or an
+  upgrade changes its collation's letters**
+  ([below](#a-regexp_count-column-given-another-collation)). Call it in a 1-1
+  transform, not an aggregate, over a column whose collation isn't the
+  database's default
+  ([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
 * **Run every Trellis process as the one Trellis role**, which owns the
   sources ([recommendations](recommendations.md#one-trellis-role)). A worker
   role that doesn't own a partitioned source misses changes through a new
@@ -131,8 +151,8 @@ catalog row, and a read one the window left otherwise alone shows the pass
 the rewrite.
 
 ```sql
--- A metadata change to the same column within one reconcile interval
--- (5 s by default), before or after the rewrite:
+-- A metadata change to the same column between the same two passes, before
+-- or after the rewrite:
 ALTER TABLE orders ALTER COLUMN amount SET DEFAULT 0;
 ALTER TABLE orders ALTER COLUMN amount TYPE integer USING amount * 10;
 
@@ -151,6 +171,10 @@ or a same-type `USING` rewrite of a column that has:
 * a compression method or a storage mode set (`SET COMPRESSION`, `SET
   STORAGE`), rewritten for the first time since;
 * a non-default collation, rewritten without restating `COLLATE`.
+
+A same-type `USING` rewrite of any column is also missed when no reconcile
+pass runs between it and a `pg_upgrade` to PostgreSQL 17 or 18. The pass
+compares the column's catalog row, and both versions changed its form.
 
 A widening that outgrows a copy Trellis keeps (`integer` to `bigint` under
 `amount AS amount` or `SUM(amount)`) pauses those readers instead, and their
@@ -268,30 +292,64 @@ is checked on every reconcile pass, which pauses its readers. A read column's
 type is unchanged, so the pass's retype check doesn't see the change, and the
 readers stay `live`.
 
-**What goes wrong:** rows the definition computes after the change compare
-under the new collation (`status = 'open'` holds for `'OPEN'`), and rows it
-computed before keep the old result, so a 1-1 target mixes the two. An
-aggregate can hold a value neither collation gives: a row counted under the
-old comparison is taken out under the new one, so `SUM(CASE WHEN status =
-'open' THEN 1 ELSE 0 END)` drops to `0` for a group that still holds an
-`'open'` row once an `'OPEN'` row leaves it. A `WHERE` comparing the column
-gets membership wrong the same way: under `WHERE status = 'open'` a 1-1
-target lacks an `'OPEN'` row until that row next changes, and an aggregate
-takes an `'OPEN'` row out of a group it was never counted in. A text
-function that refuses a nondeterministic collation (`STRPOS`) raises `0A000`
-on every change instead, and the definition is quarantined, which is
-reported.
+**What goes wrong:** under the new collation `status = 'open'` also holds for
+`'OPEN'`, and not everything Trellis computes follows it:
+
+* A one-table 1-1 target mixes the two. Rows computed after the change compare
+  under the new collation, and earlier rows keep their old result. A `WHERE`
+  gets membership wrong the same way.
+* A 1-1 `JOIN` keeps comparing exactly, after a `request_backfill` too.
+* An aggregate, with or without a `JOIN`, compares each captured change
+  exactly. A rebuild compares under the new collation, so after a
+  `request_backfill` a group can hold a value neither gives.
+
+`STRPOS` splits the same way on PostgreSQL 18. Earlier versions refuse it under
+a nondeterministic collation, and every version refuses `REGEXP_COUNT`. Where
+it's refused, a one-table 1-1 transform has its changed keys held, which is
+reported. An aggregate or 1-1 `JOIN` goes on computing from the exact text, and
+its `self_check` fails.
 
 **Detected by:** `self_check`.
 
-**Repair:** `ALTER TRANSFORM` the definition so it no longer compares or
-searches the column (a `WHERE` can't be altered: drop the definition and
-define it again), or change the column back to a deterministic collation,
-then `request_backfill` the table. To avoid it, pause the transforms that
-read the column before changing its collation.
+**Repair:** change the column back to a deterministic collation, then
+`request_backfill` the table. To keep the new collation, take the comparison
+out of the definition: `ALTER TRANSFORM` a field of a one-table 1-1, or
+`PAUSE`, `DROP TRANSFORM` and define again for a `WHERE`, an aggregate or a
+`JOIN`. To avoid it, pause the transforms that read the column before changing
+its collation.
 
 **Ends with:** [#1643](https://github.com/salesforce-misc/trellis/issues/1643),
 research on detecting a collation change the way a retype is detected.
+
+<a id="regexp-count-recollated"></a>
+
+### A `REGEXP_COUNT` column given another collation
+
+**When:** a column a definition passes to `REGEXP_COUNT` changes to another
+deterministic collation that puts some character in other classes
+(`[[:alpha:]]`, `\w`):
+
+```sql
+-- é was a letter under the old collation, and isn't under "C":
+ALTER TABLE reviews ALTER COLUMN body TYPE text COLLATE "C";
+```
+
+An upgrade of Postgres, ICU or the system's C library can have the same effect:
+PostgreSQL 18's `pg_c_utf8` counts letters that 17's doesn't.
+
+**What goes wrong:** rows computed before the change keep the old count. A 1-1
+target's row is repaired by the next write that changes a column it reads. An
+aggregate's groups stay wrong. A 1-1 `JOIN` counts over hidden tables that
+keep the old collation, so rows written later are wrong too.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the table. A 1-1 `JOIN` needs `PAUSE` and
+`RESUME` instead. An aggregate goes wrong again unless the new collation is the
+database's default
+([below](#an-aggregates-regexp_count-over-a-column-with-its-own-collation)).
+
+**Ends with:** [#1568](https://github.com/salesforce-misc/trellis/issues/1568).
 
 ## Writes past a unique key
 
@@ -357,9 +415,8 @@ A trigger disabled and enabled again by name is seen. These aren't:
   ```
 
 * a capture function is replaced by hand and put back before the next pass;
-* capture is disrupted and put back, and the database is then restored from a
-  dump, or upgraded with `pg_upgrade`, before a pass sees it: a restore
-  records the triggers it finds;
+* capture is disrupted and put back with no pass between that and a
+  `pg_upgrade`: the first pass after an upgrade records the triggers it finds;
 * a logical-replication subscription gains the table and loses it again
   before the next pass. The apply worker fires no statement trigger.
 
@@ -376,16 +433,17 @@ removes them.
 **Ends with:** [#1654](https://github.com/salesforce-misc/trellis/issues/1654)
 studies a signal for the attach and inherit shapes. The others are documented:
 a replaced function's footprint also moves on routine `GRANT`s and owner
-changes, and a restore leaves nothing to compare.
+changes, and a `pg_upgrade` leaves nothing to compare.
 
 <a id="unlogged-source-reset"></a>
 
 ### An unlogged source emptied by a crash or failover
 
-**When:** a source table is `UNLOGGED` (created so, or `SET UNLOGGED` after
-define), and Postgres empties it: crash recovery, an immediate shutdown, a
-failover to a standby, a restore of a physical backup or PITR, or a restore
-of a dump taken with `--no-unlogged-table-data`.
+**When:** a source table, or a leaf of a partitioned source, is `UNLOGGED`
+(created so, or `SET UNLOGGED` after define), and Postgres empties it: crash
+recovery, an immediate shutdown, a failover to a standby, a restore of a
+physical backup or PITR, or a restore of a dump taken with
+`--no-unlogged-table-data`.
 
 **What goes wrong:** the reset fires no trigger, so targets keep every row
 derived from the old contents, and changes captured before a crash still
@@ -394,9 +452,10 @@ apply over the empty table.
 **Detected by:** `self_check`.
 
 **Repair:** after any of those events, `request_backfill` each unlogged
-source. Better, don't use unlogged tables as sources: define accepts them.
+source, or the partitioned source an unlogged leaf belongs to. Better, don't
+use unlogged tables as sources: define accepts them.
 
-**Ends with:** nothing filed.
+**Ends with:** [#2569](https://github.com/salesforce-misc/trellis/issues/2569).
 
 <a id="merge-moves-partition"></a>
 
@@ -404,7 +463,7 @@ source. Better, don't use unlogged tables as sources: define accepts them.
 
 **When:** a `MERGE` whose `UPDATE` action (`WHEN NOT MATCHED BY SOURCE …
 UPDATE` included) changes a row's partition. A plain `UPDATE` that moves a
-row, and a `MERGE` that keeps every row in its partition, are unaffected.
+row is unaffected.
 
 **What goes wrong:** a Postgres bug in the transition tables Trellis's
 capture reads:
@@ -425,6 +484,28 @@ capture reads:
 with `DELETE` and `INSERT`.
 
 **Ends with:** a Postgres fix; it's reported upstream.
+
+<a id="merge-inserts-then-updates"></a>
+
+### A `MERGE` that inserts a row, then updates others
+
+**When:** on a PostgreSQL minor before 15.20, 16.16, 17.12 or 18.7, one `MERGE`
+on a partitioned source inserts a row and then updates others, even if no row
+changes partition. The query plan decides which comes first, so the same
+statement can be right one time and wrong the next. A `MERGE` that names a
+plain table, or the partition itself, is unaffected.
+
+**What goes wrong:** a Postgres bug (CVE-2026-116312) in the transition tables
+Trellis's capture reads: the inserted row stands in for the new image of a row
+updated after it. Each such row's new values are lost, and the inserted row is
+counted again.
+
+**Detected by:** `self_check`.
+
+**Repair:** upgrade the Postgres minor, then `request_backfill` the table, or
+`PAUSE`/`RESUME` the transforms that read it.
+
+**Ends with:** PostgreSQL 15.20, 16.16, 17.12 and 18.7.
 
 <a id="source-rename-roundtrip"></a>
 
@@ -511,13 +592,18 @@ attaching a partition.
   `BEFORE` trigger returning another row or `NULL`, or a rule Postgres runs in
   their place), or the table set `UNLOGGED`, which a crash or failover
   empties;
+* a target's column re-typed by hand with a modifier that rounds
+  (`numeric(10,0)`, `timestamp(0)`), which rounds every later write too;
+* another Trellis instance that adopted the target while it was empty
+  ([transforms](transforms.md#a-target-whose-name-is-taken)): both write it,
+  and either one's `DROP TRANSFORM` drops it;
 * DML, DDL or a data load into Trellis's own schema, such as another
   database's catalog rows.
 
 Some hand changes are loud instead: a target dropped, one of its columns
-dropped, renamed or re-typed, or its key constraint dropped fails the next
-drain or pauses the definition, and a resume refuses while the target is
-missing.
+dropped, renamed or re-typed to a type that can't hold the source's values, or
+its key constraint dropped fails the next drain or pauses the definition, and
+a resume refuses while the target is missing.
 
 **What goes wrong:** Trellis assumes it's the only writer and believes what it
 finds. An edited target row stays wrong until its key is recomputed for
@@ -526,10 +612,14 @@ ring are its record of what every target has applied, so it acts on whatever
 a change to them says.
 
 **Detected by:** `self_check` reports a target's wrong rows, and a hidden
-table's. A change to Trellis's schema isn't detected.
+table's. It doesn't compare a 1-1 target's `__ledger` or Trellis's schema.
 
 **Repair:** first drop a trigger or rule added by hand, or `SET LOGGED`.
 
+* **A column re-typed by hand:** `PAUSE`/`RESUME`, which gives it its type
+  back. `request_backfill` rounds again.
+* **Two instances on one target:** `PAUSE` and `DROP TRANSFORM` in both, then
+  define it again in one.
 * **A 1-1 target:** `PAUSE`/`RESUME`, or `request_backfill` of its source,
   repairs rows edited, deleted, added or re-keyed by hand and a truncate: a
   rebuild deletes the target rows no source row backs. A target dropped by
@@ -550,8 +640,7 @@ table's. A change to Trellis's schema isn't detected.
   again. A target the changed catalog has no definition for is a plain table
   to Trellis: drop it by hand before defining it again.
 
-**Ends with:** [#1209](https://github.com/salesforce-misc/trellis/issues/1209)
-weighs refusing or detecting such writes. Until then it's a rule
+**Ends with:** documented; it's a rule
 ([transforms — Target tables are Trellis-owned](transforms.md#target-tables-are-trellis-owned)).
 
 <a id="partial-restore"></a>
@@ -561,25 +650,47 @@ weighs refusing or detecting such writes. Until then it's a rule
 **When:** a restore rewinds part of what Trellis keeps in step, without the
 rest:
 
-* Trellis's schema alone;
-* Trellis's schema and the sources, without the targets;
-* the targets alone;
-* a data-only reload into a target.
+* a data-only reload into Trellis's schema;
+* the targets alone, their tables recreated or only their data reloaded.
 
-Restoring the sources alone is loud: it recreates their tables, so their
-readers pause until `RESUME`. A data-only reload of a source goes through its
-capture triggers.
+These aren't silent: a `pg_restore` that recreates Trellis's schema pauses every
+transform, one that recreates the sources alone pauses their readers, and
+`RESUME` repairs both. A data-only reload of a source goes through its capture
+triggers.
 
 **What goes wrong:** the catalog, the ring and the targets disagree about
-what has been applied. A restore of Trellis's schema loses the changes the
-ring held.
+what has been applied. A reload of Trellis's schema loses the changes the ring
+held.
 
 **Detected by:** `self_check`, on the targets.
 
-**Repair:** restore the whole database from one backup, or `PAUSE`, `DROP
+**Repair:** for the targets alone, `PAUSE` and `RESUME` each transform.
+Otherwise restore the whole database from one backup, or `PAUSE`, `DROP
 TRANSFORM` and define each affected transform again.
 
-**Ends with:** [#1209](https://github.com/salesforce-misc/trellis/issues/1209).
+**Ends with:** documented.
+
+## Collations in aggregates
+
+<a id="regexp-count-aggregate-collation"></a>
+
+### An aggregate's `REGEXP_COUNT` over a column with its own collation
+
+**When:** an aggregate, with or without a `JOIN`, calls `REGEXP_COUNT` on a
+column whose collation isn't the database's default, and the two put some
+character in different classes: `SUM(REGEXP_COUNT(body, '[[:alpha:]]'))` over
+a `body text COLLATE "C"`, in a database whose default is `C.UTF-8`.
+
+**What goes wrong:** a build counts under the column's collation, and each
+captured change under the database's default. A group goes wrong at the first
+change to a row that holds such a character.
+
+**Detected by:** `self_check`.
+
+**Repair:** `request_backfill` the table. It lasts until the next such change,
+so count in a 1-1 transform, which is right, and aggregate its target.
+
+**Ends with:** [#2583](https://github.com/salesforce-misc/trellis/issues/2583).
 
 ## Transaction-id age
 
@@ -818,7 +929,10 @@ them: it can clear a repair made ahead of it
 * **A whole-database physical backup and restore, PITR or `pg_upgrade`.**
   Sources and Trellis's state stay in step, except an unlogged source's data
   after a physical restore or PITR
-  ([above](#an-unlogged-source-emptied-by-a-crash-or-failover)).
+  ([above](#an-unlogged-source-emptied-by-a-crash-or-failover)), DDL with no
+  reconcile pass between it and a `pg_upgrade` ([above](#preconditions)), and a
+  `REGEXP_COUNT` whose letters the new version changes
+  ([above](#a-regexp_count-column-given-another-collation)).
 * **A whole-database logical dump and restore.** The ordering state in the
   dump belongs to the original cluster's WAL and transaction counter, so the
   capture pass pauses every definition, discards the changes staged before it

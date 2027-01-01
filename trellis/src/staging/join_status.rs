@@ -172,7 +172,8 @@ pub(crate) async fn for_definition(
 }
 
 /// The size of the hidden table `name` in `catalog_schema`, labelled `label`,
-/// or `None` if it doesn't exist.
+/// or `None` if it doesn't exist, or is dropped while its size waits on the
+/// drop's lock (`pg_total_relation_size` is then null).
 pub(super) async fn hidden_table_size(
     client: &impl GenericClient,
     catalog_schema: &str,
@@ -187,11 +188,13 @@ pub(super) async fn hidden_table_size(
             &[&regclass_arg(&qualified)],
         )
         .await?;
-    Ok(row.map(|row| HiddenTableSize {
-        table: label,
-        name: name.to_string(),
-        estimated_rows: row.get::<_, i64>(0).max(0),
-        bytes: row.get(1),
+    Ok(row.and_then(|row| {
+        Some(HiddenTableSize {
+            table: label,
+            name: name.to_string(),
+            estimated_rows: row.get::<_, i64>(0).max(0),
+            bytes: row.get::<_, Option<i64>>(1)?,
+        })
     }))
 }
 

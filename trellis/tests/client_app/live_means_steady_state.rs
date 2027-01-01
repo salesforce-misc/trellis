@@ -1,8 +1,8 @@
 //! `live` means steady state (ADR-0002, "What `live` promises").
 //!
-//! Once a definition reports `live`, a watermark token taken after a commit
-//! and awaited with `Trellis::await_converged` guarantees the target reflects
-//! every commit at or before the token. Each test here drives one build path
+//! Once a definition reports `live`, a watermark token taken after a write
+//! commits and awaited with `Trellis::await_converged` guarantees the target
+//! reflects that write. Each test here drives one build path
 //! and checks exactly that contract against a running engine: wait for
 //! `live` through `Trellis::status`, take a token, await it, compare the
 //! target with the source. Nothing starts a build by hand; the staging

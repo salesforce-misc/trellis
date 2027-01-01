@@ -497,7 +497,7 @@ it:
   partition state: the dump's partition oids and `HASH` bounds are no longer
   the live ones. `RESUME` each definition, which rebuilds it from the restored
   source ([After a restore or an upgrade](#runbooks)).
-* **`pg_upgrade` needs nothing.** The pass sees the new cluster, compares the
+* **`pg_upgrade` needs no repair.** The pass sees the new cluster, compares the
   recorded partitions by oid and bound, and records the upgrade's reset
   `pg_inherits` and `pg_class` `xmin`s and its rewritten bound texts without
   reading any partition as new, so no rebuild or correction runs. Let a pass run
@@ -574,8 +574,10 @@ so it doesn't fail an application transaction.
   * with neither, when `trellis status` prints `nothing undrained`, which a
     busy database may never do.
 * **After a restore or an upgrade:**
-  * a `pg_upgrade` needs nothing, and a whole-database physical backup or
-    PITR needs only a `request_backfill` of each unlogged source
+  * a `pg_upgrade` needs nothing if a reconcile pass ran between it and any DDL
+    before or after it ([preconditions](known-correctness-gaps.md#preconditions)),
+    and a whole-database physical backup or PITR needs only a
+    `request_backfill` of each unlogged source
     ([known correctness gaps](known-correctness-gaps.md#an-unlogged-source-emptied-by-a-crash-or-failover));
   * a logical dump (`pg_dump`, `pg_restore`), into another cluster, another
     database or over the same one, pauses every transform of every kind on
@@ -599,9 +601,10 @@ so it doesn't fail an application transaction.
     `trellis_capture_*` triggers and restores the rest (with
     `--exit-on-error` or `--single-transaction`, leave those triggers out
     with `-L`). The `RESUME` installs capture afresh;
-  * Trellis's schema or the targets restored without the rest need the
-    affected transforms paused, dropped and defined again, or the whole
-    database restored from one backup.
+  * Trellis's schema restored alone pauses every transform: `RESUME` them. The
+    targets restored alone, or a data-only reload into Trellis's schema, pause
+    nothing and need a repair
+    ([known correctness gaps](known-correctness-gaps.md#part-of-the-database-restored-from-another-point-in-time)).
 * **A logical dump (`pg_dump`) that includes Trellis's schema** holds `ACCESS
   SHARE` on the ring slots for its whole run, so no slot can be truncated.
   Seals and drains go on and targets don't lag, but once rotation reaches a

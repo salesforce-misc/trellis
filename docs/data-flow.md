@@ -121,8 +121,9 @@ polling for `live` waits out the rebuild
 - **No transform is `live` when `apply` returns.** Poll `Trellis::status`
   until it is ([embedding — Poll to `live`](embedding.md#poll-to-live-dont-wait)),
   then take `Trellis::watermark_token` and `await_converged` on it. `live`
-  is the steady state: a token awaited after it covers every commit at or
-  before the token ([ADR-0002](decisions/0002-async-data-flow.md#what-live-promises)).
+  is the steady state: a token awaited after it covers every write committed
+  before the token, except just after DDL or a `TRUNCATE`
+  ([ADR-0002](decisions/0002-async-data-flow.md#what-live-promises)).
   `await_converged` checks the ring, never a definition's status, so on its
   own it doesn't wait for a build.
 - **A staging worker must be running**, and drain threads for any build
@@ -216,8 +217,9 @@ Derived tables are eventually consistent. Two ways to reason about staleness:
   source LSN.
 
 **The contract.** A value read before `await_converged` may be inconsistent.
-After it, values are exact: `await_converged` is how a reader gets exact
-values.
+After it, a `live` transform's values are exact, except just after DDL or a
+`TRUNCATE` ([ADR-0002](decisions/0002-async-data-flow.md#what-live-promises)):
+`await_converged` is how a reader gets exact values.
 
 What inconsistent looks like, and why a group holds a row only while its row
 count is above 0, is

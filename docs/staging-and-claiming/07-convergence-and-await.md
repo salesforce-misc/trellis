@@ -4,9 +4,11 @@
 
 **What this owns:** answering "has my write been reflected yet?" without lying.
 
-**The guarantee:** *every un-reflected effect of a commit at position L is
-represented by at least one pending position at or below L.* The predicate may
-over-report ("not yet" when actually done); it must never say "done" when it is not.
+**The guarantee:** *every un-reflected effect of a captured change committed at
+position L is represented by at least one pending position at or below L.* The
+predicate may over-report ("not yet" when actually done); it must never say "done"
+when it is not. Which commits that covers is
+[ADR-0002](../decisions/0002-async-data-flow.md#what-live-promises)'s rule.
 
 Every naïve version produces **false `converged`** by narrowing the question to
 something cheaper. If you build one thing from this series carefully, build this one.
@@ -88,10 +90,11 @@ WAL insert position when it runs, below its commit's position; only rows with
 genuinely unknown origin (a build's `NULL`-key recomputes, a write
 made outside a drain) stay `NULL`.
 
-> **Invariant (await soundness):** every un-reflected effect of a commit at
-> position L is represented by ≥1 pending change with `origin_lsn <= L`. Any staging
-> path that sets `origin_lsn` higher than the oldest un-reflected trigger — i.e.
-> forgets the LEAST-merge — silently breaks read-your-writes.
+> **Invariant (await soundness):** every un-reflected effect of a captured change
+> committed at position L is represented by ≥1 pending change with
+> `origin_lsn <= L`. Any staging path that sets `origin_lsn` higher than the oldest
+> un-reflected trigger — i.e. forgets the LEAST-merge — silently breaks
+> read-your-writes.
 
 ## The trap: no per-batch summary band
 

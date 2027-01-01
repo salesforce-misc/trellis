@@ -1129,12 +1129,17 @@ end
 ### Reading your own writes
 
 `live` is where the read-your-writes contract starts. Once a transform
-reports `live`, write to its source, let the commit return, take a
-`watermark_token`, and pass it to `await_converged`: when that returns, the
-target reflects the write
+reports `live`, write to its source (`INSERT`, `UPDATE`, `DELETE`, `MERGE` or
+`COPY FROM`), let the commit return, take a `watermark_token`, and pass it to
+`await_converged`: when that returns, the target reflects the write. The same
+pair, taken right after the poll above reads `live`, waits out the last of the
+build's own changes.
+
+DDL or a `TRUNCATE`, on a source or one of its partitions, isn't covered until
+the next reconcile pass finds it, about 5 seconds later by default, and nor is
+a write that follows it. From that pass on, poll for `live` again, then take a
+token
 ([ADR-0002 — What `live` promises](decisions/0002-async-data-flow.md#what-live-promises)).
-The same pair, taken right after the poll above reads `live`, waits out the
-last of the build's own changes.
 
 ```rust
 let token = trellis.watermark_token().await?;

@@ -566,9 +566,11 @@ async fn privilege_faults(
             &[&role, &schema, &tables, &quoted],
         )
         .await?;
+    // Null for a table dropped after `to_regclass` found it: no fault of the
+    // role's.
     Ok(rows
         .into_iter()
-        .filter(|row| !row.get::<_, bool>(2))
+        .filter(|row| row.get::<_, Option<bool>>(2) == Some(false))
         .map(|row| CaptureFault::MissingPrivilege {
             role: role.to_string(),
             privilege: row.get(0),

@@ -1194,10 +1194,16 @@ impl Trellis {
     ///
     /// [`TransformStatus::Live`] means the transform is in its steady state
     /// (ADR-0002, "What `live` promises"): from then on, a
-    /// [`Trellis::watermark_token`] taken after a commit and awaited with
+    /// [`Trellis::watermark_token`] taken after an `INSERT`, `UPDATE`,
+    /// `DELETE`, `MERGE` or `COPY FROM` commits and awaited with
     /// [`Trellis::await_converged`] guarantees its target reflects that
-    /// commit. A `live` 1-1 one rebuilding fields (an `ALTER
-    /// TRANSFORM` that added or changed fields, a resumed column) reports
+    /// write. DDL or a `TRUNCATE`, on a source or one of its partitions, and
+    /// any write that follows it, are covered only from the next reconcile
+    /// pass, about 5 seconds later by default, which rebuilds, corrects or
+    /// pauses the transform if it needs to.
+    ///
+    /// A `live` 1-1 transform rebuilding fields (an `ALTER TRANSFORM` that
+    /// added or changed fields, a resumed column) reports
     /// [`TransformStatus::Backfilling`] until they are built, and so
     /// does an aggregate over a partitioned source while it is corrected for a
     /// partition that was attached, detached, dropped or truncated (ADR-0017),
@@ -2183,7 +2189,7 @@ impl Trellis {
         .await
     }
 
-    /// Blocks until every effect committed at or before `token` (see
+    /// Blocks until every captured change committed at or before `token` (see
     /// [`Trellis::watermark_token`]) has been reflected in its target(s), or
     /// `timeout` elapses — the read-your-writes primitive an embedder
     /// reaches for after writing to a source table and needing to see that
@@ -2208,11 +2214,12 @@ impl Trellis {
     /// [`TransformStatus::Live`] yet (including one reporting
     /// [`TransformStatus::CatchingUp`]) may still be missing rows after this
     /// returns. Check [`Trellis::status`] for that. Once it reports `live`,
-    /// a token taken after a commit and awaited here covers that commit
-    /// (ADR-0002, "What `live` promises"). That includes a repair that
-    /// rebuilds a definition ([`Trellis::request_backfill`]): the definition
-    /// reads `backfilling` from the call's return, so polling for `live`
-    /// first waits out the rebuild.
+    /// a token taken after a write commits and awaited here covers that
+    /// write, except just after DDL or a `TRUNCATE`, which
+    /// [`Trellis::status`] describes (ADR-0002, "What `live` promises").
+    /// A repair that rebuilds a definition ([`Trellis::request_backfill`])
+    /// is covered too: the definition reads `backfilling` from the call's
+    /// return, so polling for `live` first waits out the rebuild.
     ///
     /// Like every call, this lasts at most the call's deadline (30 seconds):
     /// a longer `timeout` is cut to what is left of it, and a caller that

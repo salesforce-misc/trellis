@@ -184,7 +184,8 @@ per value. So:
   collation; an aggregate target's take the database default, which is always
   deterministic.
 - **`STRPOS` and `REGEXP_COUNT` need a deterministic collation** on the column
-  they read, directly or through `COALESCE` or another field, because Postgres refuses them under a nondeterministic one while
+  they read, directly or through `COALESCE` or another field. Postgres refuses
+  them under a nondeterministic one (`STRPOS` only before version 18), while
   Trellis would compute them from the exact text. `CHAR_LENGTH` and
   `OCTET_LENGTH` accept any column.
 - **Text comparisons need a deterministic collation** on the column they
@@ -198,8 +199,9 @@ per value. So:
 
 What happens when a collation changes after define is in
 [capture drift](staging-and-claiming/capture-drift.md#a-re-typed-key-column-or-an-outgrown-copy),
-and what that misses in
-[known correctness gaps](known-correctness-gaps.md#a-columns-values-rewritten-in-place-by-alter-column-type).
+and what that misses in known correctness gaps
+([a nondeterministic one](known-correctness-gaps.md#a-read-column-given-a-nondeterministic-collation),
+[`REGEXP_COUNT`](known-correctness-gaps.md#a-regexp_count-column-given-another-collation)).
 
 ## Exact integers
 

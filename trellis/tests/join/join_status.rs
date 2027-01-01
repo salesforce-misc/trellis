@@ -203,3 +203,70 @@ async fn a_filtered_p_estimate_does_not_wait_on_the_table_lock() {
     assert!(status.partials_warning.is_none());
     migration.batch_execute("rollback").await.expect("unlock");
 }
+
+/// A hidden table dropped while `status` waits to size it (the definition is
+/// being dropped or redefined) is left out: `status` answers.
+#[tokio::test]
+async fn a_hidden_table_dropped_while_it_is_sized_is_left_out() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let raw = connect(db.dsn()).await;
+    raw.batch_execute(
+        "create table public.orders (id integer primary key, region text); \
+         create table public.items (id integer primary key, order_id integer, qty integer); \
+         create index on public.items (order_id)",
+    )
+    .await
+    .expect("create tables");
+    let trellis = Trellis::connect(
+        Config::from_dsn(db.dsn().to_string()).expect("valid dsn"),
+        TrellisOptions::default(),
+    )
+    .await
+    .expect("connect");
+    trellis.apply(BY_REGION).await.expect("define");
+    let id: i64 = raw
+        .query_one(
+            "select id from transform_definitions where target_table = 'public.by_region'",
+            &[],
+        )
+        .await
+        .expect("id")
+        .get(0);
+    let dropping = connect(db.dsn()).await;
+    let pid: i32 = dropping
+        .query_one("select pg_backend_pid()", &[])
+        .await
+        .expect("pid")
+        .get(0);
+    // `T` is sized last, so nothing reads it after its size.
+    dropping
+        .batch_execute(&format!(
+            "begin; drop table {DEFAULT_SCHEMA}.join_{id}_t cascade"
+        ))
+        .await
+        .expect("drop");
+    let status = tokio::spawn(async move { join_status(&trellis).await });
+    // Bounded wait for `status` to queue behind the drop's lock.
+    let mut blocked = false;
+    for _ in 0..600 {
+        blocked = raw
+            .query_one(
+                "select exists (select 1 from pg_stat_activity \
+                                where $1 = any(pg_blocking_pids(pid)))",
+                &[&pid],
+            )
+            .await
+            .expect("blocked")
+            .get(0);
+        if blocked {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(blocked, "status waits for the drop");
+    dropping.batch_execute("commit").await.expect("commit");
+    let status = status.await.expect("status doesn't panic");
+    let names: Vec<_> = status.hidden_tables.iter().map(|t| t.table).collect();
+    assert_eq!(names, ["P", "M", "J"]);
+}

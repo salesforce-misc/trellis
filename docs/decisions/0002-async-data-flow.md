@@ -946,11 +946,21 @@ locked group recompute, so it can come later.
 
 ### What `live` promises
 
-`live` tells an operator that a
-transform is in its **steady state**. Once a definition reports `live`, a
-watermark token taken after any commit and awaited with
-`Trellis::await_converged` guarantees that the transform's values reflect
-every commit at or before that token. Nothing else is needed.
+`live` tells an operator that a transform is in its **steady state**. What it
+promises depends on the kind of statement:
+
+- **DML** (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY FROM`): once a
+  definition reports `live`, a watermark token taken after the commit and
+  awaited with `Trellis::await_converged` guarantees that the transform's
+  values reflect it. Nothing else is needed.
+- **DDL and `TRUNCATE`**, on a source or one of its partitions: the next
+  capture pass finds the change, about 5 seconds later by default, and
+  rebuilds, corrects or pauses the definition if it needs to. Until then
+  `live` promises nothing for the transforms that read that source, even for
+  DML that follows.
+
+The exceptions to both are
+[known correctness gaps](../known-correctness-gaps.md).
 
 For that to hold, `live` is strict: it is reported only once every chunk has
 committed. Every captured change

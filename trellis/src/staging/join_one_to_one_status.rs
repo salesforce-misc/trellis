@@ -259,24 +259,33 @@ async fn largest_group(
     pages: i64,
     threshold: i64,
 ) -> Result<Option<(String, i64)>, tokio_postgres::Error> {
+    // The key's columns are read under positional names: a user's column may
+    // carry any name, `n` or `rows` among them.
     let columns: Vec<String> = key.iter().map(|c| quote_ident(c)).collect();
-    let not_null: Vec<String> = columns.iter().map(|c| format!("{c} is not null")).collect();
-    let same: Vec<String> = columns.iter().map(|c| format!("r.{c} = top.{c}")).collect();
-    let texts: Vec<String> = columns.iter().map(|c| format!("top.{c}::text")).collect();
+    let names: Vec<String> = (1..=key.len()).map(|i| format!("k{i}")).collect();
+    let pairs = || columns.iter().zip(&names);
+    let keys: Vec<String> = pairs().map(|(c, k)| format!("s.{c} as {k}")).collect();
+    let not_null: Vec<String> = columns
+        .iter()
+        .map(|c| format!("s.{c} is not null"))
+        .collect();
+    let same: Vec<String> = pairs().map(|(c, k)| format!("r.{c} = top.{k}")).collect();
+    let texts: Vec<String> = names.iter().map(|k| format!("top.{k}::text")).collect();
     let tomb = quote_ident(schema::TOMBSTONE_COLUMN);
     let cap = threshold.saturating_mul(COUNT_CAP_FACTOR);
     let sql = format!(
         "with sample as ( \
-             select {columns} from {r} tablesample system ($1::float8) \
-             where not {tomb} and {not_null}), \
+             select {keys} from {r} s tablesample system ($1::float8) \
+             where not s.{tomb} and {not_null}), \
          top as ( \
-             select {columns}, count(*) as n from sample \
-             group by {columns} order by n desc, {columns} limit {PROBE_KEYS}) \
+             select {names}, count(*) as n from sample \
+             group by {names} order by n desc, {names} limit {PROBE_KEYS}) \
          select concat_ws(',', {texts}), \
                 (select count(*) from (select 1 from {r} r \
                                        where {same} and not r.{tomb} limit $2) c) as rows \
          from top order by rows desc, 1 limit 1",
-        columns = columns.join(", "),
+        keys = keys.join(", "),
+        names = names.join(", "),
         not_null = not_null.join(" and "),
         same = same.join(" and "),
         texts = texts.join(", "),

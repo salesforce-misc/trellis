@@ -119,13 +119,13 @@ that reads only other columns stays `live`.
 ### `live`
 
 The steady state: once a transform reports `live`, a watermark token taken
-after a commit and awaited with `Trellis::await_converged` guarantees its
-target reflects that commit
-([embedding — Reading your own writes](embedding.md#reading-your-own-writes)).
-The rows a 1-1 build staged into the ring for keys with a `NULL` part, which
-no chunk's range reaches, may still be draining when it flips, but they gate
-every token, so the await covers them
-([ADR-0002](decisions/0002-async-data-flow.md#what-live-promises)).
+after a write commits and awaited with `Trellis::await_converged` guarantees
+its target reflects that write, except just after DDL or a `TRUNCATE`
+([ADR-0002](decisions/0002-async-data-flow.md#what-live-promises); how to use
+it is in [embedding](embedding.md#reading-your-own-writes)). The rows a 1-1
+build staged into the ring for keys with a `NULL` part, which no chunk's range
+reaches, may still be draining when it flips, but they gate every token, so the
+await covers them.
 
 A paused column of the definition's own 1-1 target (its fuse tripped, or
 `PAUSE TRANSFORM t.col`) leaves the status `live`: the column stops updating

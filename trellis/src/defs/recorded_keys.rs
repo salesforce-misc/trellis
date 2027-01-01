@@ -1631,7 +1631,8 @@ async fn source_key_now(
 /// `index`, but those and the column's own `NOT NULL`: a user's view
 /// (through its rewrite rule), index, constraint, foreign key or statistics
 /// object, named with its schema whatever the `search_path`, so a resume's
-/// outcome names it as the resume does.
+/// outcome names it as the resume does. One dropped after `pg_depend` is read
+/// has no identity and is left out.
 async fn dependents(
     client: &impl GenericClient,
     table: &str,
@@ -1668,6 +1669,7 @@ async fn dependents(
                             where c.oid = d.objid and c.contype = 'n'))) \
                and not (d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass \
                         and d.objid = $4) \
+               and o.identity is not null \
              order by 1",
             &[
                 (&ddl::regclass_arg(table), Type::TEXT),
@@ -1916,6 +1918,39 @@ mod tests {
         assert!(
             missing(&client, "public.t").await.expect("check").is_none(),
             "the recorded key has its index"
+        );
+    }
+
+    /// A dependent dropped after `pg_depend` is read blocks nothing. The
+    /// repeatable-read snapshot holds the scan before the drop, while
+    /// `pg_identify_object` reads the catalog as it is now.
+    #[tokio::test]
+    async fn a_dependent_dropped_after_the_scan_is_left_out() {
+        let cluster = testkit::TestCluster::start();
+        let db = cluster.create_isolated_database().await;
+        let client = connect(db.dsn()).await;
+        client
+            .batch_execute(
+                "create table public.t (a integer); \
+                 create view public.kept as select a from public.t; \
+                 create view public.gone as select a from public.t",
+            )
+            .await
+            .expect("the table and its views");
+        client
+            .batch_execute("begin isolation level repeatable read; select 1")
+            .await
+            .expect("take the snapshot");
+        connect(db.dsn())
+            .await
+            .batch_execute("drop view public.gone")
+            .await
+            .expect("drop");
+        assert_eq!(
+            dependents(&client, "public.t", Some("a"), 0, 0)
+                .await
+                .expect("dependents"),
+            ["view public.kept"]
         );
     }
 

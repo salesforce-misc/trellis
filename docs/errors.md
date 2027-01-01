@@ -690,12 +690,13 @@ strings as equal. Use a deterministic collation
 ### T0109 NondeterministicCollationTextFunction
 
 A column with a nondeterministic collation passed to `STRPOS` or
-`REGEXP_COUNT`, which Postgres refuses for every row, or compared as text (`=`,
-`<>`, `!=`, `IS [NOT] DISTINCT FROM`, `NULLIF`), where its `=` would treat
-distinct strings as equal; directly or through `COALESCE`, a `CASE` result or a
-field. Use a deterministic collation, or a column with one. After define: under
-`STRPOS` or `REGEXP_COUNT`, [Per row](transforms.md#per-row); on a column only
-compared, nothing detects it ([known correctness
+`REGEXP_COUNT`, which Postgres refuses for every row (`STRPOS` only before
+version 18), or compared as text (`=`, `<>`, `!=`, `IS [NOT] DISTINCT FROM`,
+`NULLIF`), where its `=` would treat distinct strings as equal; directly or
+through `COALESCE`, a `CASE` result or a field. Use a deterministic collation,
+or a column with one. After define: [Per row](transforms.md#per-row) in a
+one-table 1-1 transform that calls a function Postgres refuses under the
+collation; otherwise nothing detects it ([known correctness
 gaps](known-correctness-gaps.md#a-read-column-given-a-nondeterministic-collation)).
 
 ### T0110 QualifiedSourceTableNotFound

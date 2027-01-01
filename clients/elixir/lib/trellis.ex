@@ -818,8 +818,10 @@ defmodule Trellis do
   Waits until every change committed at or before `token` has reached its
   target tables, or `timeout_ms` passes (a `:timeout` error; retry it).
 
-  It waits for captured changes only: a transform that isn't `:live` yet
-  may still be missing rows when this returns (see `status/2`).
+  It waits for captured changes only. When this returns, a transform that
+  isn't `:live` yet may still be missing rows (see `status/2`), and so may
+  one whose source just had DDL or a `TRUNCATE`, until the next reconcile
+  pass (`docs/embedding.md`, "Reading your own writes").
 
   A call returns within 30 seconds, so a longer `timeout_ms` is cut short
   with a `:timeout` error: to wait longer, call again. The wait holds no

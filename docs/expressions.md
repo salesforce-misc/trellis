@@ -162,9 +162,12 @@ support](type-support.md#dates-and-times)).
 
 Formulas may only use **immutable** functions and operators — those whose output
 depends solely on their inputs. Anything depending on database state outside the
-row (current time, timezone, collation, session settings, random values) is
-disallowed: incremental maintenance requires that re-evaluating a formula on
-unchanged inputs always yields the same result.
+row (current time, timezone, session settings, random values) is disallowed:
+incremental maintenance requires that re-evaluating a formula on unchanged
+inputs always yields the same result.
+
+`REGEXP_COUNT` is the exception: its character classes follow the column's
+collation ([what that can leave wrong](known-correctness-gaps.md#a-regexp_count-column-given-another-collation)).
 
 ## WHERE
 

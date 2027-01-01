@@ -536,7 +536,7 @@ Granularity is the target's key space: what one target row stands for. There
 are four: 1-1, aggregate, join aggregate and 1-1 `JOIN`. Every target is
 eventually consistent: a value read before `await_converged` may be
 inconsistent, and an aggregate's small or hot group can briefly show a
-combination no source state produces; after it, values are exact
+combination no source state produces; after it, a `live` target's are exact
 ([Reading derived data](data-flow.md#reading-derived-data)). The state that
 keeps an aggregate or a `JOIN` exact lives in hidden tables in Trellis's
 catalog schema, named by the transform's internal id, which readers get no

@@ -301,10 +301,11 @@ pub fn columns(pairs: &[(&str, ValueType)]) -> HashMap<String, ValueType> {
         .collect()
 }
 
-/// `sql`'s rows, each rendered as a row literal, `(1,25,2)`.
+/// `sql`'s rows, each rendered as a row literal, `(1,25,2)`. `r.*` is always the
+/// whole row; a bare `r` is the column, when `sql` returns one of that name.
 pub async fn rows(client: &Client, sql: &str) -> Vec<String> {
     client
-        .query(&format!("select r::text from ({sql}) r"), &[])
+        .query(&format!("select (r.*)::text from ({sql}) r"), &[])
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
         .into_iter()

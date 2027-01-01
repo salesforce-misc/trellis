@@ -559,8 +559,10 @@ module Trellis
     # target tables, or timeout_ms passes (a TimeoutError; retry it). Returns
     # nil.
     #
-    # It waits for captured changes only: a transform that isn't :live yet
-    # may still be missing rows when this returns (see #status).
+    # It waits for captured changes only. When this returns, a transform that
+    # isn't :live yet may still be missing rows (see #status), and so may one
+    # whose source just had DDL or a TRUNCATE, until the next reconcile pass
+    # (docs/embedding.md, "Reading your own writes").
     #
     # Like every call, it returns within 30 seconds: a longer timeout_ms is
     # cut to that, and a caller that wants to wait longer calls again. Calls

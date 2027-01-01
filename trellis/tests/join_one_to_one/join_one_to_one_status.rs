@@ -473,3 +473,74 @@ async fn a_sampled_r_still_finds_the_large_group_and_counts_it_exactly() {
     d.set_fan_out_warning_rows(200_000);
     assert_eq!(warned(&d).await, None);
 }
+
+/// A join column may carry any name the probe's own SQL uses for something
+/// else: its count, its row number, its subqueries.
+#[tokio::test]
+async fn a_join_column_named_like_the_probes_own_columns_is_counted() {
+    for name in [
+        "n",
+        "rows",
+        "top",
+        "sample",
+        "s",
+        "c",
+        "r",
+        "k1",
+        "concat_ws",
+    ] {
+        let d = Driver::start(
+            &format!(
+                "create table public.a (id integer primary key, \"{name}\" integer); \
+                 create table public.b (id integer primary key, k integer, w integer); \
+                 create unique index on public.b (k); \
+                 insert into public.a values (1, 1), (2, 1), (3, 1), (4, 2); \
+                 insert into public.b values (1, 1, 10)"
+            ),
+            &[(name, ValueType::Integer(IntWidth::Int4))],
+            &[&format!(
+                "TRANSFORM jl FROM public.a LEFT JOIN public.b ON a.\"{name}\" = b.k \
+                 SELECT b.w AS w"
+            )],
+            &["public.a", "public.b"],
+        )
+        .await;
+        d.set_fan_out_warning_rows(2);
+        assert_eq!(
+            warned(&d).await,
+            Some(("1".to_string(), 3, 2)),
+            "join column {name:?}"
+        );
+    }
+}
+
+/// The same at every position of a star, with a composite key whose columns
+/// carry each other's positional names.
+#[tokio::test]
+async fn a_stars_join_columns_named_like_the_probes_own_columns_are_counted() {
+    let d = Driver::start(
+        "create table public.a (id integer primary key, k2 integer, k1 integer, n integer); \
+         create table public.b (id integer primary key, x integer, y integer, w integer, \
+             unique (x, y)); \
+         create table public.c (id integer primary key, z integer unique, w integer); \
+         insert into public.a values \
+             (1, 1, 7, 5), (2, 1, 7, 5), (3, 1, 7, 5), (4, 7, 1, 5), (5, 7, 2, 6); \
+         insert into public.b values (1, 1, 7, 10); \
+         insert into public.c values (1, 5, 20)",
+        &["id", "k2", "k1", "n"].map(|c| (c, ValueType::Integer(IntWidth::Int4))),
+        &[
+            "TRANSFORM jl FROM public.a LEFT JOIN public.b ON a.k2 = b.x AND a.k1 = b.y \
+           LEFT JOIN public.c ON a.n = c.z SELECT b.w AS bw, c.w AS cw",
+        ],
+        &["public.a", "public.b", "public.c"],
+    )
+    .await;
+    d.set_fan_out_warning_rows(2);
+    let warned: Vec<_> = join_status(&d)
+        .await
+        .fan_out_warnings
+        .into_iter()
+        .map(|w| (w.position, w.key, w.rows))
+        .collect();
+    assert_eq!(warned, [(1, "1,7".to_string(), 3), (2, "5".to_string(), 4)]);
+}
