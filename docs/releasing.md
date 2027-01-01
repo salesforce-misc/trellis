@@ -122,7 +122,8 @@ failed release can be re-run.
 Running the workflow by hand (Actions, "Release", Run workflow) is a dry run:
 it builds and checks everything and keeps it as workflow artifacts, touching
 no release. Its versions are the engine crate's, and it leaves `DEVELOPING`
-unchecked, since a commit between releases develops the next one.
+unchecked, since a commit between releases develops the next one. A pull request
+that changes the workflow or a script it runs gets the same dry run.
 
 ## Publishing the packages
 

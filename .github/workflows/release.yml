@@ -1,10 +1,9 @@
 name: Release
 
 # Builds a Trellis release and attaches it to the tag's GitHub release
-# (docs/releasing.md). Nothing else triggers it: merging a change does
-# nothing. It publishes no package: crates.io, Hex and RubyGems are published
-# by hand afterwards, from the released tag and these assets, with
-# .github/scripts/publish-packages.sh.
+# (docs/releasing.md). Merging a change does nothing. It publishes no
+# package: crates.io, Hex and RubyGems are published by hand afterwards, from
+# the released tag and these assets, with .github/scripts/publish-packages.sh.
 #
 # - Pushing a `v<version>` tag, where <version> is the version of every
 #   crate, mix.exs and Trellis::VERSION, and its release the one
@@ -23,6 +22,8 @@ name: Release
 #   when run from a `v*` tag: only the `release` job does, and it runs only
 #   on a tag push to salesforce-misc/trellis (the repository Trellis.Native
 #   downloads from).
+# - A pull request that changes this file or a script it runs does the same as
+#   running it by hand, so a break shows before the release that needs it.
 #
 # The org's Actions policy allows only a curated set of third-party actions
 # (see .github/actions/rust-toolchain/action.yml), so this uses GitHub's own
@@ -35,6 +36,19 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/rust-toolchain/**
+      - .github/scripts/build-cli.sh
+      - .github/scripts/build-elixir-nif.sh
+      - .github/scripts/build-ruby-gem.sh
+      - .github/scripts/check-release-binary.sh
+      - .github/scripts/elixir-prepare-hex-package.sh
+      - .github/scripts/ruby-gem-smoke.rb
+      - .github/scripts/ruby-prepare-source-gem.sh
+      - .github/scripts/setup-beam.sh
+      - .github/scripts/setup-ruby.sh
 
 concurrency:
   group: release-${{ github.ref }}

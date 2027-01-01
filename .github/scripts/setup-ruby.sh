@@ -76,10 +76,17 @@ esac
 
 curl -sSfL -o "$work/ruby.tar.gz" \
   "https://github.com/ruby/ruby-builder/releases/download/$tag/$asset"
-if command -v sha256sum >/dev/null; then
-  echo "$expected  $work/ruby.tar.gz" | sha256sum --check --quiet
+# Compared here, not with `--check`: macOS 15 ships a `sha256sum` that has no
+# long options.
+if command -v shasum >/dev/null; then
+  actual="$(shasum -a 256 "$work/ruby.tar.gz")"
 else
-  echo "$expected  $work/ruby.tar.gz" | shasum -a 256 --check --quiet
+  actual="$(sha256sum "$work/ruby.tar.gz")"
+fi
+actual="${actual%% *}"
+if [ "$actual" != "$expected" ]; then
+  echo "setup-ruby: $asset has sha256 $actual, not the $expected GitHub records" >&2
+  exit 1
 fi
 
 # The tarball holds a single `<arch>/` directory, the prefix's last component.
