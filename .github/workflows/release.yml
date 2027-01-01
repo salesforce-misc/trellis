@@ -76,6 +76,7 @@ jobs:
     name: CLI ${{ matrix.target }}
     needs: versions
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +133,7 @@ jobs:
     name: NIF ${{ matrix.target }}
     needs: versions
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -176,6 +178,7 @@ jobs:
     name: Hex package
     needs: versions
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -216,6 +219,7 @@ jobs:
     # Every platform cross-compiles on an x86_64 runner, in rb-sys's
     # container for it (.github/scripts/build-ruby-gem.sh).
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -260,6 +264,7 @@ jobs:
     name: Check ${{ matrix.platform }} on Ruby ${{ matrix.ruby }}
     needs: platform-gem
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -285,17 +290,21 @@ jobs:
             sh -c 'gem install --local --no-document /gems/*.gem && ruby /scripts/ruby-gem-smoke.rb'
 
   check-darwin-gem:
-    # Homebrew's Ruby, one minor version: macOS runners have no container to
-    # choose one with.
+    # On the Ruby clients/ruby/.tool-versions pins, from ruby-builder's
+    # builds (setup-ruby.sh), not Homebrew's Ruby: Homebrew ships no Intel
+    # bottles, so `brew install ruby` builds from source there. ruby-builder's
+    # macOS Rubies link the runner image's preinstalled Homebrew gmp, libyaml
+    # and openssl@3.
     name: Check ${{ matrix.platform }}
     needs: platform-gem
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: arm64-darwin, runner: macos-15 }
-          - { platform: x86_64-darwin, runner: macos-15-intel }
+          - { platform: arm64-darwin, arch: arm64, runner: macos-15 }
+          - { platform: x86_64-darwin, arch: x86_64, runner: macos-15-intel }
     steps:
       - uses: actions/checkout@v4
 
@@ -304,13 +313,27 @@ jobs:
           name: gem-${{ matrix.platform }}
           path: gems
 
-      - name: Install and load the gem
+      - name: Install Ruby
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          brew install ruby
-          ruby="$(brew --prefix ruby)/bin"
-          "$ruby/gem" install --local --no-document --install-dir "$RUNNER_TEMP/gem-home" gems/*.gem
+          set -euo pipefail
+          bin="$(.github/scripts/setup-ruby.sh clients/ruby/.tool-versions)"
+          echo "RUBY_BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Install and load the gem
+        # Catches setup-ruby.sh installing another architecture's build, which
+        # would load the wrong gem extension (or none).
+        run: |
+          set -euo pipefail
+          platform="$("$RUBY_BIN/ruby" -e 'print RUBY_PLATFORM')"
+          case "$platform" in
+            ${{ matrix.arch }}-darwin*) ;;
+            *) echo "Ruby's platform is $platform, not ${{ matrix.arch }}-darwin" >&2; exit 1 ;;
+          esac
+          "$RUBY_BIN/gem" install --local --no-document --install-dir "$RUNNER_TEMP/gem-home" gems/*.gem
           GEM_HOME="$RUNNER_TEMP/gem-home" GEM_PATH="$RUNNER_TEMP/gem-home" \
-            "$ruby/ruby" .github/scripts/ruby-gem-smoke.rb
+            "$RUBY_BIN/ruby" .github/scripts/ruby-gem-smoke.rb
 
   source-gem:
     # The fallback for any platform without a platform gem: it builds the
@@ -318,6 +341,7 @@ jobs:
     name: Source gem
     needs: versions
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -384,6 +408,7 @@ jobs:
     needs: [cli, nif, hex-package, check-linux-gem, check-darwin-gem, source-gem]
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'salesforce-misc/trellis'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:

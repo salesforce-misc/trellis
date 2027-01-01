@@ -452,6 +452,9 @@ setup do
 end
 ```
 
+A load that starts with a `TRUNCATE` disables the triggers before it
+([runbooks](../../docs/operations.md#runbooks)).
+
 `resume_capture_disruptions/2` first pauses the readers of any disrupted
 table itself (`Trellis.detect_capture_disruptions/1`), so it doesn't wait for
 the staging worker's next pass; resumes only the definitions paused with kind

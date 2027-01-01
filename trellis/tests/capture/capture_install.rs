@@ -1336,6 +1336,34 @@ async fn a_widen_waits_out_a_writer_running_the_old_function() {
     holder.batch_execute("commit").await.expect("commit");
 }
 
+/// A `TRUNCATE` staged before a widen or an install holds its gate: its page
+/// clears every applying target, so it would clear a build that started before
+/// it drained, with any row capture never staged.
+#[tokio::test]
+async fn an_undrained_truncate_holds_the_gate() {
+    let cluster = TestCluster::start();
+    let db = cluster.create_isolated_database().await;
+    let mut client = connect(db.dsn()).await;
+    install_t(&mut client).await;
+    client
+        .batch_execute("truncate public.t")
+        .await
+        .expect("a captured truncate");
+    assert_eq!(
+        install::reconcile(&mut client, DEFAULT_SCHEMA, &spec_of_t(&["a", "b"]), None)
+            .await
+            .expect("widen"),
+        Progress::Done(CaptureAction::Widen)
+    );
+    let gate = capture_gate(&client, "public.t").await.expect("a gate");
+    assert!(
+        table_changes_pending_through(&client, "public.t", gate)
+            .await
+            .expect("gate predicate"),
+        "the truncate is still undrained"
+    );
+}
+
 /// The gate is read once the widen holds the table lock, not when its
 /// attempt starts. A writer open since before the attempt writes again and
 /// commits while that attempt waits for the lock: it ran the old function

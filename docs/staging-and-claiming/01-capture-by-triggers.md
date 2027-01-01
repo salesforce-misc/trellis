@@ -189,7 +189,8 @@ put one in front of it, and the pass rules out both:
    capture gate for the table (`capture_gates`), the insert position read
    while it holds the table lock. A definition's build doesn't start while any
    change to the table at or below the gate is pending
-   (`capture::gate`); a gate no change holds any more is deleted.
+   (`capture::gate`); a gate no change holds any more is deleted. A pending
+   `TRUNCATE` holds it too: its page would clear the build.
 2. **A `JOIN`'s joined table.** A `JOIN` sourced from `U` that reads a column
    of its joined table `T` would not be held by `U`'s gate, which `T`'s doesn't
    cover. So a definition starts only once every table it reads is captured

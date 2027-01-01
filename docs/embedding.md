@@ -281,6 +281,8 @@ So:
   `Trellis::detect_capture_disruptions` runs the reconcile pass's check on
   the caller's connection, so a script that has just loaded data pauses the
   readers at once instead of a pass later (`trellis detect-disruptions`).
+  A load that starts with a `TRUNCATE` disables the triggers before it
+  ([runbooks](operations.md#runbooks)).
   `self_check` reports a broken capture as a `capture` divergence before it
   compares any rows
   ([known correctness gaps — Capture disrupted and restored between two passes](known-correctness-gaps.md#capture-disrupted-and-restored-between-two-passes)).

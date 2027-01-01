@@ -545,6 +545,34 @@ so it doesn't fail an application transaction.
   that ends with `ENABLE TRIGGER ALL`:** the readers of the table are paused.
   `RESUME` each one, which rebuilds it
   ([embedding](embedding.md#what-the-staging-worker-needs-from-the-database)).
+* **For a bulk load that starts with a `TRUNCATE`,** disable the triggers
+  before the `TRUNCATE`, so it leaves nothing in the ring to clear the
+  rebuild:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE orders DISABLE TRIGGER ALL;
+  TRUNCATE orders;
+  -- load
+  ALTER TABLE orders ENABLE TRIGGER ALL;
+  COMMIT;
+  ```
+
+  Then run `trellis detect-disruptions` and `RESUME` each reader it paused.
+  Where Postgres refuses `ALL` (a table with foreign keys, for a role that
+  isn't a superuser), write `USER`.
+* **After a `TRUNCATE` with the triggers on,** wait until it has drained
+  before anything that rebuilds a reader of the table: a `RESUME`, a
+  `request_backfill`, a new definition, rewriting a read column, or, on a
+  partitioned table, attaching, detaching, dropping or truncating a partition
+  ([known correctness gaps](known-correctness-gaps.md#a-rebuild-made-while-a-truncate-is-still-draining)):
+  * from a shell, `trellis self-check --timeout 3600 <target>`, naming a
+    `live` target that doesn't read the table and has no check running. It
+    has drained once the command exits 0;
+  * from a program, `await_converged` on a `watermark_token` taken after the
+    `TRUNCATE` commits;
+  * with neither, when `trellis status` prints `nothing undrained`, which a
+    busy database may never do.
 * **After a restore or an upgrade:**
   * a `pg_upgrade` needs nothing, and a whole-database physical backup or
     PITR needs only a `request_backfill` of each unlogged source
